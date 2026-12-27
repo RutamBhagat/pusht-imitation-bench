@@ -15,6 +15,7 @@ from rich.table import Table
 
 from pusht_bench.baselines.bc_mlp import train_bc_mlp
 from pusht_bench.eval_harness import DEFAULT_MAX_EPISODE_STEPS, evaluate_policy
+from pusht_bench.report import CORE_BENCHMARK_IDS, generate_report, render_markdown_tables
 from pusht_bench.schemas import DelayMode, PerturbationConfig, RngMode, TrainRecipe
 
 app = typer.Typer(
@@ -226,6 +227,76 @@ def eval_cmd(
     table.add_row("Amortized Step Latency", f"{result.amortized_step_latency_ms:.2f} ms/step")
     table.add_row("Result JSON", str(resolved_json))
     console.print(table)
+
+
+@app.command("report")
+def report_cmd(
+    results_dir: Annotated[
+        Path,
+        typer.Option("--results-dir", help="Directory containing validated EvalResult JSONs."),
+    ] = Path("results"),
+    assets_dir: Annotated[
+        Path,
+        typer.Option("--assets-dir", help="Directory to write publication PNG figures."),
+    ] = Path("assets"),
+    summary_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--summary-json",
+            help="Path for report_summary.json (defaults to <results-dir>/report_summary.json).",
+        ),
+    ] = None,
+    markdown_out: Annotated[
+        Path | None,
+        typer.Option("--markdown-out", help="Optional path to write Markdown summary tables."),
+    ] = None,
+    n_bootstrap: Annotated[
+        int,
+        typer.Option("--n-bootstrap", min=100, help="Number of paired bootstrap resamples."),
+    ] = 10_000,
+    print_markdown: Annotated[
+        bool,
+        typer.Option("--print-markdown", help="Print Markdown summary tables to stdout."),
+    ] = False,
+) -> None:
+    """Compute matched-seed summary tables, paired stats, and publication figures from results/."""
+    report = generate_report(
+        results_dir=results_dir,
+        assets_dir=assets_dir,
+        summary_json_out=summary_json,
+        markdown_out=markdown_out,
+        n_bootstrap=n_bootstrap,
+    )
+
+    if print_markdown:
+        typer.echo(render_markdown_tables(report))
+        return
+
+    table = Table(title=f"PushT Benchmark Core Summary (N={len(report.seeds)} Matched Seeds)")
+    table.add_column("Policy", style="bold")
+    table.add_column("Success [95% CI]", justify="right")
+    table.add_column("Avg Reward", justify="right")
+    table.add_column("Near-Miss", justify="right")
+    table.add_column("Chunk p50 / p95", justify="right")
+    table.add_column("Amortized", justify="right")
+    for rid in CORE_BENCHMARK_IDS:
+        if rid not in report.runs:
+            continue
+        r = report.runs[rid]
+        ci_str = f"[{r.success_ci_low * 100:.1f}%, {r.success_ci_high * 100:.1f}%]"
+        table.add_row(
+            r.label,
+            f"{r.success_rate * 100:.1f}% {ci_str}",
+            f"{r.avg_max_reward:.4f}",
+            f"{r.near_miss_rate * 100:.1f}%",
+            f"{r.forward_latency_p50_ms:.2f} / {r.forward_latency_p95_ms:.2f} ms",
+            f"{r.amortized_step_latency_ms:.2f} ms",
+        )
+    console.print(table)
+    console.print(
+        f"[bold green]Generated {len(report.figure_paths)} figures[/bold green] in {assets_dir} "
+        f"and wrote {report.summary_json_path}"
+    )
 
 
 if __name__ == "__main__":

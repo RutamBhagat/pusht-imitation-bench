@@ -1,0 +1,56 @@
+name: CI (CPU-Only)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SDL_VIDEODRIVER: dummy
+      UV_LINK_MODE: copy
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-path: "uv.lock"
+
+      - name: Install CPU-only environment from frozen lockfile
+        run: uv sync --frozen --extra cpu --group dev
+
+      - name: Verify CPU-only wheel resolution (no CUDA, torchcodec, or pygame)
+        run: |
+          uv run --no-sync python -c "
+          import importlib.metadata as m, torch
+          assert '+cpu' in torch.__version__, f'Expected CPU PyTorch, got {torch.__version__}'
+          installed = {d.metadata['Name'].lower() for d in m.distributions() if d.metadata and 'Name' in d.metadata}
+          for forbidden in ('torchcodec', 'pygame'):
+              assert forbidden not in installed, f'Forbidden package installed in CPU CI: {forbidden}'
+          assert 'pygame-ce' in installed, 'Expected pygame-ce to be installed'
+          print('Verified CPU-only CI env:', torch.__version__)
+          "
+
+      - name: Lint (ruff check)
+        run: uv run --no-sync ruff check src/ tests/
+
+      - name: Format check (ruff format)
+        run: uv run --no-sync ruff format --check src/ tests/
+
+      - name: Type check (ty)
+        run: uv run --no-sync ty check src/ tests/
+
+      - name: Run CPU test suite (pytest -m "not gpu")
+        run: uv run --no-sync pytest -m "not gpu" -v
