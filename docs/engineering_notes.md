@@ -183,3 +183,36 @@ A chronological record of non-obvious failures, silent misconfigurations, and fa
   - **Why `Sync d=1` has a smaller raw jump (`7.43 px`) than `Async d=1` (`13.12 px`):** Under `d=1` synchronous lag, the delayed policy replans from a 1-step stale state and outputs a lagged position closer to the agent's just-executed position rather than advancing cleanly ahead; as delay grows to `d=3`, stale overshoots flip this (`Sync 20.96 px` vs. `ΠGDM RTC 19.17 px`, $\Delta = -2.20\text{ px}\;[-3.60, -0.73]$).
   - **VJP latency overhead (`1.97×`):** Backpropagating through the 76M 1D U-Net across all 20 DDIM steps raises chunk-query p95 latency from `46.9 ms` (`Sync`/`Async Naive`) and `51.7 ms` (`RePaint`, `1.10×`) to **`92.2–92.6 ms`** (`1.97×`) — still inside the `100 ms` 10 Hz control tick, though with only `~7 ms` headroom.
 
+---
+
+## 8. Multi-Seed Training Replication & Hierarchical Variance Audit (Slice 8)
+
+### 8.1 `lerobot-train` shifts periodic validation seeds with `cfg.seed` (`start_seed=cfg.seed`)
+- **Symptom / Risk:** Inspecting `lerobot/scripts/lerobot_train.py` before launching multi-seed training revealed that built-in periodic evaluation calls `eval_policy_all(..., start_seed=cfg.seed)`. Consequently, training with `--seed=1001` evaluates periodic checkpoints on episodes `1001..1010` and `--seed=1002` evaluates on `1002..1011`, rather than the fixed disjoint validation set `1000..1009` used by `seed=1000` (confirmed directly in the `seed=1002` training log's `per_episode` output).
+- **Fix:** Kept all 4 multi-seed YAML recipes (`configs/act_c20_a8_noaug_seed{1001,1002}.yaml`, `configs/diffusion_pusht_seed{1001,1002}.yaml`) bit-identical to `seed=1000` in every hyperparameter, and performed checkpoint selection offline via `evaluate_policy()` strictly on the fixed disjoint validation set `1000..1009` across every saved milestone (`010000..060000` for ACT; `025000..100000/pretrained_model_ema` with `DDPM-100` for Diffusion):
+  - **ACT `seed=1001`:** `060000` (`50.0%`, `0.9097` reward) > `050000` (`40.0%`, `0.6984`) > `040000` (`20.0%`).
+  - **ACT `seed=1002`:** `060000` (`40.0%`, `0.7849` reward) > `050000` (`30.0%`, `0.8405`) = `030000` (`30.0%`, `0.7752`).
+  - **Diffusion EMA `seed=1001`:** `100000` (`80.0%`, `0.9593` reward) > `050000` (`70.0%`, `0.9678`) > `075000` (`60.0%`).
+  - **Diffusion EMA `seed=1002`:** `050000` (`60.0%`, `0.9944` reward) > `100000` (`60.0%`, `0.9532`) > `025000`/`075000` (`40.0%`).
+
+### 8.2 Two-way crossed hierarchical bootstrap vs. flat pooled bootstrap & `K = 3` statistical caveat
+- **Design Rationale:** Evaluating $K = 3$ independent training seeds on the exact same $N = 50$ PushT initial-condition seeds yields a $K \times N$ **crossed random-effects** matrix ($Y_{k,j} = \mu + \alpha_k + \beta_j + \epsilon_{k,j}$), with true grand-mean variance $\text{Var}(\bar{Y}) = \sigma_\alpha^2 / K + \sigma_\beta^2 / N + \sigma_\epsilon^2 / (KN)$.
+  - A flat bootstrap pooling all `150` rollouts ignores training-seed clustering ($\alpha_k$) and severely underestimates CI width (pseudo-replication).
+  - Resampling eval seeds independently inside each drawn training seed underestimates the shared initial-pose variance ($\sigma_\beta^2 / N$) by a factor of $K$.
+  - Resampling Level 1 ($K$ training seeds with replacement) and Level 2 ($N$ matched eval seeds jointly with replacement) in `hierarchical_bootstrap_summary()` matches the exact crossed variance structure, while `hierarchical_diff_bootstrap_ci()` pairs Level 1 (`paired_training_seeds=True`) *only* when comparing identical checkpoints across two eval regimes (e.g., `DDIM-20` vs. `DDPM-100`) and resamples Level 1 independently (`paired_training_seeds=False`) across distinct architectures (`Diffusion` vs. `ACT`).
+- **Sources:**
+  - Agarwal et al., *Deep Reinforcement Learning at the Edge of the Statistical Precipice* (`rliable`, NeurIPS 2021, [arXiv:2108.13264](https://arxiv.org/abs/2108.13264); [`google-research/rliable`](https://github.com/google-research/rliable))
+  - Saravanan et al., *Application of the hierarchical bootstrap to multi-level data in neuroscience* (*Neuron* 2020)
+- **Honest $K = 3$ Caveat:** With $K = 3$ training seeds, Level-1 resampling draws from only $\binom{2K - 1}{K} = \binom{5}{3} = 10$ unique training-seed multisets. Accordingly, we report every single training seed (`1000 / 1001 / 1002`), sample `Mean ± SD`, `rliable` IQM (`scipy.stats.trim_mean(..., 0.25)` over 150 rollouts), and hierarchical 95% CIs transparently as descriptive uncertainty intervals.
+- **Verification:** `tests/test_multiseed_stats.py` verifies IQM exactness against `scipy.stats.trim_mean`, proves hierarchical CI width exceeds flat pooled bootstrap by `>3.5×` under pure between-seed variance, and confirms shared eval-difficulty cancellation.
+
+### 8.3 Multi-seed audit revises the single-seed `DDIM-20 == DDPM-100` tie & exposes deterministic `DDIM (η=0)` sticking
+- **Key Empirical Discovery:** On `seed=1000` alone, `DDIM-20` (`64.0%`, `0.9890`) tied `DDPM-100` (`64.0%`, `0.9772`, `p = 1.0`). Across `K = 3` training seeds (`150` rollouts each), a materially sharper picture emerged:
+  - **Stochastic `DDPM-100` is rock-solid across training seeds:** `64% / 72% / 70%` (**`68.7% ± 4.2%`**, IQM **`0.9996`**), decisively beating ACT (`44% / 54% / 48%` → **`48.7% ± 5.0%`**) by **`+20.0 pp [+6.0, +34.7]`** (`P(A > B) = 99.7%`).
+  - **Deterministic `DDIM` (`η = 0`) exhibits `2.4×–3.2×` higher cross-seed variance:** `DDIM-20` scores `64% / 44% / 56%` (**`54.7% ± 10.1%`**, `-14.0 pp [-32.7, +6.0]` vs. `DDPM-100`) and `DDIM-10` scores `60% / 36% / 58%` (**`51.3% ± 13.3%`**), yet both preserve nearly identical continuous reward (`0.9457` and `0.9410` vs. `0.9518`, Δ `-0.0060 [-0.0503, +0.0300]`, IQM `0.9950` vs. `0.9996`).
+  - **Implicit stochastic dithering under `noise σ = 15`:** Across all 3 seeds, ACT collapses uniformly (`6% / 10% / 0%` → **`5.3% ± 5.0%`**), whereas Diffusion `DDIM-20` achieves **`58.0% ± 6.0%`** (`52% / 58% / 64%`, `+52.7 pp [+38.7, +66.0]`, `P = 100.0%` over ACT) — *outperforming* clean `DDIM-20` on both `seed=1001` (`44% → 58%`) and `seed=1002` (`56% → 64%`). Mechanistically, deterministic `DDIM (η = 0)` lacks `DDPM`'s intermediate Langevin noise and can stall on symmetric contact equilibria just below PushT's 95% coverage cliff; small zero-mean pixel noise perturbs the conditioning slightly enough to break sticking while `GroupNorm` + `n_obs_steps=2` + `RandomCrop` reject corruption cleanly.
+
+### 8.4 Exact checkpoint resume after server restart (`diffusion_pusht_seed1001`)
+- **Event:** A harness server restart terminated `diffusion_pusht_seed1001` shortly after checkpoint `050000` was written (`outputs/diffusion_pusht_seed1001/checkpoints/last -> 050000`).
+- **Fix & Verification:** Resumed directly via `lerobot-train --resume=true --config_path=outputs/diffusion_pusht_seed1001/checkpoints/last/pretrained_model/train_config.json`, which verified and restored `training_step.json` (`50000`), `ema_state.safetensors`, `optimizer_state.safetensors`, `scheduler_state.json` (cosine LR schedule), `rng_state.safetensors`, and `EpisodeAwareSampler` epoch/offset cleanly through step `100000` (`DDPM-100` `72.0%` on `0..49`).
+

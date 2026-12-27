@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,8 @@ from pusht_bench.schemas import EvalResult, validate_matched_seeds
 from pusht_bench.stats import (
     NEAR_MISS_REWARD_THRESHOLD,
     PUSHT_SUCCESS_THRESHOLD,
+    hierarchical_bootstrap_summary,
+    hierarchical_diff_bootstrap_ci,
     mcnemar_exact,
     paired_bootstrap_ci,
 )
@@ -78,6 +80,166 @@ RTC_BENCHMARK_IDS: tuple[str, ...] = (
     "rtc_async_pigdm_d3",
 )
 
+# Multi-seed training replication groups:
+# (group_id, display_label, policy_family, condition, ((training_seed, run_id), ...))
+MULTISEED_GROUPS: tuple[
+    tuple[str, str, str, str, tuple[tuple[int, str], ...]],
+    ...,
+] = (
+    (
+        "act_clean",
+        "ACT (c=20, a=8) — Clean",
+        "act",
+        "clean",
+        (
+            (1000, "act_c20_a8_noaug_clean"),
+            (1001, "multiseed_act_s1001_clean"),
+            (1002, "multiseed_act_s1002_clean"),
+        ),
+    ),
+    (
+        "diffusion_ddpm100_clean",
+        "Diffusion EMA (DDPM-100) — Clean",
+        "diffusion",
+        "clean_ddpm100",
+        (
+            (1000, "diffusion_ddpm100_clean"),
+            (1001, "multiseed_diffusion_s1001_ddpm100_clean"),
+            (1002, "multiseed_diffusion_s1002_ddpm100_clean"),
+        ),
+    ),
+    (
+        "diffusion_ddim20_clean",
+        "Diffusion EMA (DDIM-20) — Clean",
+        "diffusion",
+        "clean",
+        (
+            (1000, "diffusion_ddim20_clean"),
+            (1001, "multiseed_diffusion_s1001_ddim20_clean"),
+            (1002, "multiseed_diffusion_s1002_ddim20_clean"),
+        ),
+    ),
+    (
+        "diffusion_ddim10_clean",
+        "Diffusion EMA (DDIM-10) — Clean",
+        "diffusion",
+        "clean_ddim10",
+        (
+            (1000, "diffusion_ddim10_clean"),
+            (1001, "multiseed_diffusion_s1001_ddim10_clean"),
+            (1002, "multiseed_diffusion_s1002_ddim10_clean"),
+        ),
+    ),
+    (
+        "act_delay3",
+        "ACT (c=20, a=8) — Delay k=3",
+        "act",
+        "delay3",
+        (
+            (1000, "stress_act_delay3_both"),
+            (1001, "multiseed_act_s1001_delay3_both"),
+            (1002, "multiseed_act_s1002_delay3_both"),
+        ),
+    ),
+    (
+        "diffusion_ddim20_delay3",
+        "Diffusion EMA (DDIM-20) — Delay k=3",
+        "diffusion",
+        "delay3",
+        (
+            (1000, "stress_diffusion_delay3_both"),
+            (1001, "multiseed_diffusion_s1001_delay3_both"),
+            (1002, "multiseed_diffusion_s1002_delay3_both"),
+        ),
+    ),
+    (
+        "act_noise15",
+        "ACT (c=20, a=8) — Noise σ=15",
+        "act",
+        "noise15",
+        (
+            (1000, "stress_act_noise15"),
+            (1001, "multiseed_act_s1001_noise15"),
+            (1002, "multiseed_act_s1002_noise15"),
+        ),
+    ),
+    (
+        "diffusion_ddim20_noise15",
+        "Diffusion EMA (DDIM-20) — Noise σ=15",
+        "diffusion",
+        "noise15",
+        (
+            (1000, "stress_diffusion_noise15"),
+            (1001, "multiseed_diffusion_s1001_noise15"),
+            (1002, "multiseed_diffusion_s1002_noise15"),
+        ),
+    ),
+)
+
+# Multi-seed hierarchical difference specs: (label, group_a, group_b, paired_training_seeds)
+MULTISEED_DIFF_SPECS: tuple[tuple[str, str, str, bool], ...] = (
+    (
+        "Clean: Diffusion (DDPM-100) vs ACT (c=20, a=8)",
+        "diffusion_ddpm100_clean",
+        "act_clean",
+        False,
+    ),
+    (
+        "Clean: Diffusion (DDIM-20) vs ACT (c=20, a=8)",
+        "diffusion_ddim20_clean",
+        "act_clean",
+        False,
+    ),
+    (
+        "Sampler Parity: Diffusion DDIM-20 vs DDPM-100",
+        "diffusion_ddim20_clean",
+        "diffusion_ddpm100_clean",
+        True,
+    ),
+    (
+        "Sampler Speedup: Diffusion DDIM-10 vs DDPM-100",
+        "diffusion_ddim10_clean",
+        "diffusion_ddpm100_clean",
+        True,
+    ),
+    (
+        "Delay k=3: Diffusion (DDIM-20) vs ACT (c=20, a=8)",
+        "diffusion_ddim20_delay3",
+        "act_delay3",
+        False,
+    ),
+    (
+        "Noise σ=15: Diffusion (DDIM-20) vs ACT (c=20, a=8)",
+        "diffusion_ddim20_noise15",
+        "act_noise15",
+        False,
+    ),
+    (
+        "Degradation (Delay k=3 vs Clean): Diffusion (DDIM-20)",
+        "diffusion_ddim20_delay3",
+        "diffusion_ddim20_clean",
+        True,
+    ),
+    (
+        "Degradation (Delay k=3 vs Clean): ACT (c=20, a=8)",
+        "act_delay3",
+        "act_clean",
+        True,
+    ),
+    (
+        "Degradation (Noise σ=15 vs Clean): Diffusion (DDIM-20)",
+        "diffusion_ddim20_noise15",
+        "diffusion_ddim20_clean",
+        True,
+    ),
+    (
+        "Degradation (Noise σ=15 vs Clean): ACT (c=20, a=8)",
+        "act_noise15",
+        "act_clean",
+        True,
+    ),
+)
+
 DISPLAY_LABELS: dict[str, str] = {
     "bc_mlp_clean": "BC-MLP (SpatialSoftmax)",
     "act_c100_default_clean": "ACT (c=100, a=100)",
@@ -116,6 +278,22 @@ DISPLAY_LABELS: dict[str, str] = {
     "rtc_async_pigdm_d1": "Async PiGDM RTC (d=1, β=1.0)",
     "rtc_async_pigdm_d2": "Async PiGDM RTC (d=2, β=1.0)",
     "rtc_async_pigdm_d3": "Async PiGDM RTC (d=3, β=1.0)",
+    "multiseed_act_s1001_clean": "ACT (c=20, a=8, seed=1001)",
+    "multiseed_act_s1002_clean": "ACT (c=20, a=8, seed=1002)",
+    "multiseed_act_s1001_delay3_both": "ACT (delay=3, seed=1001)",
+    "multiseed_act_s1002_delay3_both": "ACT (delay=3, seed=1002)",
+    "multiseed_act_s1001_noise15": "ACT (noise σ=15, seed=1001)",
+    "multiseed_act_s1002_noise15": "ACT (noise σ=15, seed=1002)",
+    "multiseed_diffusion_s1001_ddpm100_clean": "Diffusion EMA (DDPM-100, seed=1001)",
+    "multiseed_diffusion_s1002_ddpm100_clean": "Diffusion EMA (DDPM-100, seed=1002)",
+    "multiseed_diffusion_s1001_ddim20_clean": "Diffusion EMA (DDIM-20, seed=1001)",
+    "multiseed_diffusion_s1002_ddim20_clean": "Diffusion EMA (DDIM-20, seed=1002)",
+    "multiseed_diffusion_s1001_ddim10_clean": "Diffusion EMA (DDIM-10, seed=1001)",
+    "multiseed_diffusion_s1002_ddim10_clean": "Diffusion EMA (DDIM-10, seed=1002)",
+    "multiseed_diffusion_s1001_delay3_both": "Diffusion DDIM-20 (delay=3, seed=1001)",
+    "multiseed_diffusion_s1002_delay3_both": "Diffusion DDIM-20 (delay=3, seed=1002)",
+    "multiseed_diffusion_s1001_noise15": "Diffusion DDIM-20 (noise σ=15, seed=1001)",
+    "multiseed_diffusion_s1002_noise15": "Diffusion DDIM-20 (noise σ=15, seed=1002)",
 }
 
 # Okabe-Ito colorblind-safe palette.
@@ -354,6 +532,63 @@ class PairedComparison:
 
 
 @dataclass(frozen=True)
+class MultiSeedGroupSummary:
+    """Multi-seed (K training seeds x N eval seeds) hierarchical summary for one condition."""
+
+    group_id: str
+    label: str
+    policy_family: str
+    condition: str
+    training_seeds: tuple[int, ...]
+    run_ids: tuple[str, ...]
+    n_seeds: int
+    n_eval_per_seed: int
+    n_total_rollouts: int
+    per_seed_success_rates: tuple[float, ...]
+    success_mean: float
+    success_sd: float
+    success_ci_low: float
+    success_ci_high: float
+    per_seed_avg_rewards: tuple[float, ...]
+    reward_mean: float
+    reward_sd: float
+    reward_ci_low: float
+    reward_ci_high: float
+    reward_iqm: float
+    reward_iqm_ci_low: float
+    reward_iqm_ci_high: float
+    per_seed_near_miss_rates: tuple[float, ...]
+    near_miss_mean: float
+    near_miss_sd: float
+    bootstrap_resamples: int
+
+
+@dataclass(frozen=True)
+class MultiSeedComparison:
+    """Hierarchical bootstrap comparison (A - B) across K training seeds x N eval seeds."""
+
+    name: str
+    group_a: str
+    group_b: str
+    paired_training_seeds: bool
+    n_seeds_a: int
+    n_seeds_b: int
+    n_eval_per_seed: int
+    success_diff_pp: float
+    success_diff_ci_low_pp: float
+    success_diff_ci_high_pp: float
+    success_prob_a_gt_b: float
+    reward_diff: float
+    reward_diff_ci_low: float
+    reward_diff_ci_high: float
+    reward_iqm_diff: float
+    reward_iqm_diff_ci_low: float
+    reward_iqm_diff_ci_high: float
+    reward_prob_a_gt_b: float
+    bootstrap_resamples: int
+
+
+@dataclass(frozen=True)
 class BenchmarkReport:
     """Complete computed report payload and generated figure paths."""
 
@@ -363,6 +598,8 @@ class BenchmarkReport:
     paired_comparisons: list[PairedComparison]
     figure_paths: dict[str, str]
     summary_json_path: str | None = None
+    multiseed_groups: dict[str, MultiSeedGroupSummary] = field(default_factory=dict)
+    multiseed_comparisons: list[MultiSeedComparison] = field(default_factory=list)
 
 
 def load_eval_results(results_dir: Path) -> dict[str, EvalResult]:
@@ -458,6 +695,127 @@ def compute_paired_comparison(
         reward_diff=boot.mean_diff,
         reward_diff_ci_low=boot.ci_low,
         reward_diff_ci_high=boot.ci_high,
+        bootstrap_resamples=n_resamples,
+    )
+
+
+def summarize_multiseed_group(
+    group_id: str,
+    label: str,
+    policy_family: str,
+    condition: str,
+    seed_run_pairs: tuple[tuple[int, str], ...],
+    results: dict[str, EvalResult],
+    *,
+    n_resamples: int = 10_000,
+    seed: int = 0,
+) -> MultiSeedGroupSummary:
+    """Compute K x N hierarchical multi-seed summary metrics for one policy/condition."""
+    ordered_results = [results[rid] for _, rid in seed_run_pairs]
+    validate_matched_seeds(ordered_results)
+
+    succ_matrix = np.array(
+        [[1.0 if ep.success else 0.0 for ep in res.episodes] for res in ordered_results],
+        dtype=np.float64,
+    )
+    rew_matrix = np.array(
+        [[ep.max_reward for ep in res.episodes] for res in ordered_results],
+        dtype=np.float64,
+    )
+    nm_rates = tuple(float(res.near_miss_rate) for res in ordered_results)
+
+    succ_agg = hierarchical_bootstrap_summary(succ_matrix, n_resamples=n_resamples, seed=seed)
+    rew_agg = hierarchical_bootstrap_summary(rew_matrix, n_resamples=n_resamples, seed=seed + 1000)
+
+    nm_arr = np.asarray(nm_rates, dtype=np.float64)
+    nm_sd = float(np.std(nm_arr, ddof=1)) if len(nm_arr) > 1 else 0.0
+
+    return MultiSeedGroupSummary(
+        group_id=group_id,
+        label=label,
+        policy_family=policy_family,
+        condition=condition,
+        training_seeds=tuple(ts for ts, _ in seed_run_pairs),
+        run_ids=tuple(rid for _, rid in seed_run_pairs),
+        n_seeds=succ_agg.n_seeds,
+        n_eval_per_seed=succ_agg.n_eval_per_seed,
+        n_total_rollouts=succ_agg.n_total_rollouts,
+        per_seed_success_rates=succ_agg.per_seed_means,
+        success_mean=succ_agg.seed_mean,
+        success_sd=succ_agg.seed_sd,
+        success_ci_low=succ_agg.ci_low,
+        success_ci_high=succ_agg.ci_high,
+        per_seed_avg_rewards=rew_agg.per_seed_means,
+        reward_mean=rew_agg.seed_mean,
+        reward_sd=rew_agg.seed_sd,
+        reward_ci_low=rew_agg.ci_low,
+        reward_ci_high=rew_agg.ci_high,
+        reward_iqm=rew_agg.iqm,
+        reward_iqm_ci_low=rew_agg.iqm_ci_low,
+        reward_iqm_ci_high=rew_agg.iqm_ci_high,
+        per_seed_near_miss_rates=nm_rates,
+        near_miss_mean=float(nm_arr.mean()),
+        near_miss_sd=nm_sd,
+        bootstrap_resamples=n_resamples,
+    )
+
+
+def compute_multiseed_comparison(
+    name: str,
+    group_a: str,
+    group_b: str,
+    run_ids_a: tuple[str, ...],
+    run_ids_b: tuple[str, ...],
+    results: dict[str, EvalResult],
+    *,
+    paired_training_seeds: bool,
+    n_resamples: int = 10_000,
+    seed: int = 0,
+) -> MultiSeedComparison:
+    """Compute hierarchical bootstrap difference (A - B) over K x N multi-seed rollouts."""
+    res_a = [results[rid] for rid in run_ids_a]
+    res_b = [results[rid] for rid in run_ids_b]
+    seeds = validate_matched_seeds(res_a + res_b)
+
+    succ_a = np.array([[1.0 if ep.success else 0.0 for ep in r.episodes] for r in res_a])
+    succ_b = np.array([[1.0 if ep.success else 0.0 for ep in r.episodes] for r in res_b])
+    rew_a = np.array([[ep.max_reward for ep in r.episodes] for r in res_a])
+    rew_b = np.array([[ep.max_reward for ep in r.episodes] for r in res_b])
+
+    succ_diff = hierarchical_diff_bootstrap_ci(
+        succ_a,
+        succ_b,
+        paired_training_seeds=paired_training_seeds,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+    rew_diff = hierarchical_diff_bootstrap_ci(
+        rew_a,
+        rew_b,
+        paired_training_seeds=paired_training_seeds,
+        n_resamples=n_resamples,
+        seed=seed + 2000,
+    )
+
+    return MultiSeedComparison(
+        name=name,
+        group_a=group_a,
+        group_b=group_b,
+        paired_training_seeds=paired_training_seeds,
+        n_seeds_a=len(res_a),
+        n_seeds_b=len(res_b),
+        n_eval_per_seed=len(seeds),
+        success_diff_pp=succ_diff.mean_diff * 100.0,
+        success_diff_ci_low_pp=succ_diff.ci_low * 100.0,
+        success_diff_ci_high_pp=succ_diff.ci_high * 100.0,
+        success_prob_a_gt_b=succ_diff.prob_a_gt_b,
+        reward_diff=rew_diff.mean_diff,
+        reward_diff_ci_low=rew_diff.ci_low,
+        reward_diff_ci_high=rew_diff.ci_high,
+        reward_iqm_diff=rew_diff.iqm_diff,
+        reward_iqm_diff_ci_low=rew_diff.iqm_ci_low,
+        reward_iqm_diff_ci_high=rew_diff.iqm_ci_high,
+        reward_prob_a_gt_b=rew_diff.prob_a_gt_b,
         bootstrap_resamples=n_resamples,
     )
 
@@ -1457,6 +1815,258 @@ def plot_rtc_delay_mitigation(results: dict[str, EvalResult], out_path: Path) ->
     plt.close(fig)
 
 
+def plot_multiseed_variance(
+    multiseed_groups: dict[str, MultiSeedGroupSummary],
+    out_path: Path,
+) -> None:
+    """Plot 2-panel Slice 8 multi-seed variance & hierarchical CI figure (3 seeds x 50 evals)."""
+    _apply_pub_style()
+    ordered_specs = [
+        ("act_clean", "ACT\nClean", COLOR_ACT),
+        ("diffusion_ddpm100_clean", "Diff\nDDPM-100", COLOR_DIFF_LIGHT),
+        ("diffusion_ddim20_clean", "Diff\nDDIM-20", COLOR_DIFF),
+        ("diffusion_ddim10_clean", "Diff\nDDIM-10", COLOR_DIFF_TEAL),
+        ("act_delay3", "ACT\nDelay=3", COLOR_ACT),
+        ("diffusion_ddim20_delay3", "Diff\nDelay=3", COLOR_DIFF),
+        ("act_noise15", "ACT\nNoise=15", COLOR_ACT),
+        ("diffusion_ddim20_noise15", "Diff\nNoise=15", COLOR_DIFF),
+    ]
+    available = [s for s in ordered_specs if s[0] in multiseed_groups]
+    if len(available) < 6:
+        raise ValueError("Insufficient multi-seed groups for multiseed_variance.png")
+
+    x_positions: list[float] = []
+    cur = 0.0
+    prev_regime = ""
+    for gid, _, _ in available:
+        regime = "clean" if "clean" in gid else ("delay3" if "delay3" in gid else "noise15")
+        if prev_regime and regime != prev_regime:
+            cur += 0.65
+        x_positions.append(cur)
+        cur += 1.0
+        prev_regime = regime
+    xs = np.array(x_positions, dtype=np.float64)
+
+    seed_markers = [("1000", "o", -0.14), ("1001", "s", 0.0), ("1002", "^", 0.14)]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.0, 5.9))
+
+    dividers: list[float] = []
+    for i in range(1, len(available)):
+        if xs[i] - xs[i - 1] > 1.2:
+            dividers.append((xs[i - 1] + xs[i]) / 2.0)
+
+    for ax in (ax1, ax2):
+        for dx in dividers:
+            ax.axvline(dx, color="#94A3B8", linestyle=":", linewidth=1.2, zorder=1)
+
+    for idx, (gid, _, color) in enumerate(available):
+        g = multiseed_groups[gid]
+        x = xs[idx]
+        mean_pct = g.success_mean * 100.0
+        sd_pct = g.success_sd * 100.0
+        lo_err = max(0.0, (g.success_mean - g.success_ci_low) * 100.0)
+        hi_err = max(0.0, (g.success_ci_high - g.success_mean) * 100.0)
+
+        ax1.bar(
+            x,
+            mean_pct,
+            width=0.64,
+            color=color,
+            alpha=0.28,
+            edgecolor=color,
+            linewidth=1.3,
+            zorder=2,
+        )
+        ax1.errorbar(
+            x,
+            mean_pct,
+            yerr=[[lo_err], [hi_err]],
+            fmt="none",
+            ecolor="#111827",
+            elinewidth=1.45,
+            capsize=4.2,
+            zorder=4,
+        )
+        for s_idx, (s_lbl, marker, jitter) in enumerate(seed_markers):
+            if s_idx < len(g.per_seed_success_rates):
+                sv = g.per_seed_success_rates[s_idx] * 100.0
+                ax1.scatter(
+                    x + jitter,
+                    sv,
+                    color=color,
+                    edgecolor="#111827",
+                    linewidth=0.85,
+                    marker=marker,
+                    s=46,
+                    zorder=5,
+                    label=f"Train seed {s_lbl}" if idx == 0 else None,
+                )
+
+        top_y = max(mean_pct + hi_err, max(g.per_seed_success_rates) * 100.0)
+        ax1.text(
+            x,
+            min(96.0, top_y + 2.2),
+            f"{mean_pct:.1f}%\n±{sd_pct:.1f}",
+            ha="center",
+            va="bottom",
+            fontsize=7.9,
+            fontweight="bold",
+            color="#111827",
+        )
+
+    ax1.set_xticks(xs)
+    ax1.set_xticklabels([lbl for _, lbl, _ in available], fontsize=8.4)
+    ax1.set_ylim(-3.5, 114.0)
+    ax1.set_ylabel("Closed-Loop Success Rate (%)")
+    ax1.set_title("A. Success Rate: 3-Seed Strip, Mean ± SD & Hierarchical 95% CI")
+    ax1.xaxis.grid(False)
+
+    for idx, (gid, _, color) in enumerate(available):
+        g = multiseed_groups[gid]
+        x = xs[idx]
+        lo_err = max(0.0, g.reward_mean - g.reward_ci_low)
+        hi_err = max(0.0, g.reward_ci_high - g.reward_mean)
+
+        ax2.bar(
+            x,
+            g.reward_mean,
+            width=0.64,
+            color=color,
+            alpha=0.25,
+            edgecolor=color,
+            linewidth=1.3,
+            zorder=2,
+        )
+        ax2.errorbar(
+            x - 0.12,
+            g.reward_mean,
+            yerr=[[lo_err], [hi_err]],
+            fmt="none",
+            ecolor="#111827",
+            elinewidth=1.35,
+            capsize=3.5,
+            zorder=4,
+            label="Mean (95% Hier. CI)" if idx == 0 else None,
+        )
+        iqm_lo = max(0.0, g.reward_iqm - g.reward_iqm_ci_low)
+        iqm_hi = max(0.0, g.reward_iqm_ci_high - g.reward_iqm)
+        ax2.errorbar(
+            x + 0.15,
+            g.reward_iqm,
+            yerr=[[iqm_lo], [iqm_hi]],
+            fmt="D",
+            color="#111827",
+            mfc="white",
+            mec="#111827",
+            markersize=5.2,
+            elinewidth=1.2,
+            capsize=3.0,
+            zorder=6,
+            label="rliable IQM (95% Hier. CI)" if idx == 0 else None,
+        )
+        for s_idx, (_, marker, jitter) in enumerate(seed_markers):
+            if s_idx < len(g.per_seed_avg_rewards):
+                rv = g.per_seed_avg_rewards[s_idx]
+                ax2.scatter(
+                    x + jitter * 0.85,
+                    rv,
+                    color=color,
+                    edgecolor="#111827",
+                    linewidth=0.8,
+                    marker=marker,
+                    s=40,
+                    zorder=5,
+                )
+
+        top_y = max(
+            g.reward_mean + hi_err,
+            g.reward_iqm + iqm_hi,
+            max(g.per_seed_avg_rewards),
+        )
+        y_text = top_y + 0.022
+        if 0.94 <= y_text <= 1.015:
+            y_text = 1.022
+        ax2.text(
+            x,
+            min(1.045, y_text),
+            f"{g.reward_mean:.3f}\n±{g.reward_sd:.3f}",
+            ha="center",
+            va="bottom",
+            fontsize=7.6,
+            color="#111827",
+        )
+
+    ax2.axhline(
+        NEAR_MISS_REWARD_THRESHOLD,
+        color="#6B7280",
+        linestyle=":",
+        linewidth=1.1,
+        zorder=1,
+        label="Near-miss (r=0.85)",
+    )
+    ax2.axhline(
+        1.0,
+        color="#059669",
+        linestyle="--",
+        linewidth=1.0,
+        zorder=1,
+        label="Success cliff (r=1.0)",
+    )
+    ax2.set_xticks(xs)
+    ax2.set_xticklabels([lbl for _, lbl, _ in available], fontsize=8.4)
+    ax2.set_ylim(0.35, 1.20)
+    ax2.set_ylabel("Normalized Max Reward (0–1.0)")
+    ax2.set_title("B. Avg Max Reward & rliable IQM (3 Seeds × 50 Eval Seeds = 150 Rollouts)")
+    ax2.xaxis.grid(False)
+
+    regime_spans = [
+        ("Clean (d=0)", xs[0], xs[3]),
+        ("Delay k=3", xs[4], xs[5]),
+        ("Noise σ=15", xs[6], xs[7]),
+    ]
+    for r_title, x_lo, x_hi in regime_spans:
+        ax1.text(
+            (x_lo + x_hi) / 2.0,
+            110.5,
+            r_title,
+            ha="center",
+            va="top",
+            fontsize=8.6,
+            fontweight="bold",
+            color="#334155",
+            bbox={"boxstyle": "round,pad=0.22", "facecolor": "#F1F5F9", "edgecolor": "#CBD5E1"},
+        )
+        ax2.text(
+            (x_lo + x_hi) / 2.0,
+            1.175,
+            r_title,
+            ha="center",
+            va="top",
+            fontsize=8.6,
+            fontweight="bold",
+            color="#334155",
+            bbox={"boxstyle": "round,pad=0.22", "facecolor": "#F1F5F9", "edgecolor": "#CBD5E1"},
+        )
+
+    ax1.legend(
+        loc="upper right", bbox_to_anchor=(1.0, 0.89), frameon=True, framealpha=0.94, fontsize=8.0
+    )
+    ax2.legend(loc="lower left", frameon=True, framealpha=0.94, fontsize=7.9)
+
+    fig.suptitle(
+        "Multi-Seed Training Replication & Hierarchical Variance Audit "
+        "(K = 3 Training Seeds × N = 50 Eval Seeds)",
+        fontsize=12.6,
+        fontweight="bold",
+        y=0.99,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+
+
 def render_markdown_tables(report: BenchmarkReport) -> str:
     """Render reproducible GitHub-flavored Markdown tables strictly from report data."""
     lines: list[str] = []
@@ -1594,6 +2204,58 @@ def render_markdown_tables(report: BenchmarkReport) -> str:
             f"{pc.reward_diff:+.4f} [{pc.reward_diff_ci_low:+.4f}, {pc.reward_diff_ci_high:+.4f}] |"
         )
 
+    if report.multiseed_groups:
+        lines.append("")
+        lines.append(
+            "### Multi-Seed Training Replication "
+            "(K = 3 Training Seeds × N = 50 Eval Seeds = 150 Rollouts)"
+        )
+        lines.append("")
+        lines.append(
+            "| Policy & Condition | Per-Seed Success (1000 / 1001 / 1002) | Mean ± SD "
+            "| Hier. 95% CI | Avg Max Reward ± SD [Hier. 95% CI] | rliable IQM [Hier. 95% CI] |"
+        )
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
+        for gid, _, _, _, _ in MULTISEED_GROUPS:
+            if gid not in report.multiseed_groups:
+                continue
+            g = report.multiseed_groups[gid]
+            per_s = " / ".join(f"{v * 100:.0f}%" for v in g.per_seed_success_rates)
+            s_ci = f"[{g.success_ci_low * 100:.1f}%, {g.success_ci_high * 100:.1f}%]"
+            r_ci = f"[{g.reward_ci_low:.4f}, {g.reward_ci_high:.4f}]"
+            iqm_ci = f"[{g.reward_iqm_ci_low:.4f}, {g.reward_iqm_ci_high:.4f}]"
+            lines.append(
+                f"| {g.label} | {per_s} | "
+                f"**{g.success_mean * 100:.1f}% ± {g.success_sd * 100:.1f}%** | "
+                f"{s_ci} | "
+                f"{g.reward_mean:.4f} ± {g.reward_sd:.4f} {r_ci} | "
+                f"{g.reward_iqm:.4f} {iqm_ci} |"
+            )
+
+    if report.multiseed_comparisons:
+        lines.append("")
+        lines.append(
+            "### Multi-Seed Cross-Seed Replication Audit (Two-Level Hierarchical Bootstrap)"
+        )
+        lines.append("")
+        lines.append(
+            "| Comparison (A vs B) | Seed Pairing | Δ Success [Hier. 95% CI] "
+            "| P(A > B) | Δ Avg Reward [Hier. 95% CI] | Δ IQM Reward [Hier. 95% CI] |"
+        )
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
+        for mc in report.multiseed_comparisons:
+            pairing = "Paired seeds" if mc.paired_training_seeds else "Indep. seeds"
+            lines.append(
+                f"| {mc.name} | {pairing} | "
+                f"**{mc.success_diff_pp:+.1f} pp** "
+                f"[{mc.success_diff_ci_low_pp:+.1f}, {mc.success_diff_ci_high_pp:+.1f}] | "
+                f"{mc.success_prob_a_gt_b * 100:.1f}% | "
+                f"{mc.reward_diff:+.4f} "
+                f"[{mc.reward_diff_ci_low:+.4f}, {mc.reward_diff_ci_high:+.4f}] | "
+                f"{mc.reward_iqm_diff:+.4f} "
+                f"[{mc.reward_iqm_diff_ci_low:+.4f}, {mc.reward_iqm_diff_ci_high:+.4f}] |"
+            )
+
     return "\n".join(lines) + "\n"
 
 
@@ -1664,6 +2326,44 @@ def generate_report(
         plot_rtc_delay_mitigation(results, rtc_path)
         figure_paths["rtc_delay_mitigation"] = str(rtc_path)
 
+    multiseed_groups: dict[str, MultiSeedGroupSummary] = {}
+    group_run_ids: dict[str, tuple[str, ...]] = {}
+    for g_idx, (gid, label, family, cond, seed_pairs) in enumerate(MULTISEED_GROUPS):
+        if all(rid in results for _, rid in seed_pairs):
+            multiseed_groups[gid] = summarize_multiseed_group(
+                gid,
+                label,
+                family,
+                cond,
+                seed_pairs,
+                results,
+                n_resamples=n_bootstrap,
+                seed=5000 + g_idx,
+            )
+            group_run_ids[gid] = tuple(rid for _, rid in seed_pairs)
+
+    multiseed_comparisons: list[MultiSeedComparison] = []
+    for c_idx, (cname, ga, gb, paired_train) in enumerate(MULTISEED_DIFF_SPECS):
+        if ga in group_run_ids and gb in group_run_ids:
+            multiseed_comparisons.append(
+                compute_multiseed_comparison(
+                    cname,
+                    ga,
+                    gb,
+                    group_run_ids[ga],
+                    group_run_ids[gb],
+                    results,
+                    paired_training_seeds=paired_train,
+                    n_resamples=n_bootstrap,
+                    seed=7000 + c_idx,
+                )
+            )
+
+    if len(multiseed_groups) >= 6:
+        ms_path = fig_dir / "multiseed_variance.png"
+        plot_multiseed_variance(multiseed_groups, ms_path)
+        figure_paths["multiseed_variance"] = str(ms_path)
+
     resolved_summary = (
         Path(summary_json_out) if summary_json_out is not None else res_dir / "report_summary.json"
     )
@@ -1674,15 +2374,21 @@ def generate_report(
         paired_comparisons=paired_comparisons,
         figure_paths=figure_paths,
         summary_json_path=str(resolved_summary),
+        multiseed_groups=multiseed_groups,
+        multiseed_comparisons=multiseed_comparisons,
     )
 
-    payload = {
+    payload: dict[str, Any] = {
         "n_runs": report.n_runs,
         "seeds": report.seeds,
         "figure_paths": report.figure_paths,
         "runs": {k: asdict(v) for k, v in report.runs.items()},
         "paired_comparisons": [asdict(c) for c in report.paired_comparisons],
     }
+    if report.multiseed_groups:
+        payload["multiseed_groups"] = {k: asdict(v) for k, v in report.multiseed_groups.items()}
+    if report.multiseed_comparisons:
+        payload["multiseed_comparisons"] = [asdict(c) for c in report.multiseed_comparisons]
     resolved_summary.parent.mkdir(parents=True, exist_ok=True)
     resolved_summary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 

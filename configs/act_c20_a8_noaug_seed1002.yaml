@@ -1,0 +1,23 @@
+run_name: act_c20_a8_noaug_seed1002
+output_dir: outputs/act_c20_a8_noaug_seed1002
+policy_type: act
+dataset_repo_id: lerobot/pusht
+env_type: pusht
+device: cuda
+seed: 1002
+steps: 60000
+batch_size: 32
+save_freq: 10000
+env_eval_freq: 10000
+log_freq: 500
+num_workers: 4
+eval_n_episodes: 10
+eval_batch_size: 1
+eval_use_async_envs: false
+policy_args:
+  chunk_size: 20
+  n_action_steps: 8
+  optimizer_lr: 5.0e-5
+  optimizer_lr_backbone: 1.0e-5
+image_transforms:
+  enable: false
