@@ -1,0 +1,612 @@
+"""Seed-locked closed-loop PushT evaluation harness with dual latency tracking."""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib.metadata
+import subprocess
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import gym_pusht  # noqa: F401
+import gymnasium as gym
+import imageio.v2 as imageio
+import numpy as np
+import torch
+from lerobot.configs import PreTrainedConfig
+from lerobot.envs import (
+    make_env_config,
+    make_env_pre_post_processors,
+    preprocess_observation,
+)
+from lerobot.policies import (
+    ACTConfig,
+    DiffusionConfig,
+    PreTrainedPolicy,
+    get_policy_class,
+    make_pre_post_processors,
+)
+from lerobot.processor import policy_output_to_transition, transition_to_policy_action
+from lerobot.utils.constants import ACTION
+from lerobot.utils.random_utils import set_seed
+from torch import Tensor
+
+from pusht_bench.baselines.bc_mlp import BCMLPPolicy
+from pusht_bench.schemas import (
+    EpisodeResult,
+    EvalResult,
+    HardwareProvenance,
+    PerturbationConfig,
+    RngMode,
+    validate_checkpoint_dir,
+)
+from pusht_bench.stats import PUSHT_SUCCESS_THRESHOLD, compute_near_miss_rate, wilson_ci
+
+PUSHT_TASK_DESCRIPTION = "Push the T-shaped block onto the T-shaped target."
+DEFAULT_MAX_EPISODE_STEPS = 300
+
+
+@dataclass(frozen=True)
+class LoadedPolicyBundle:
+    """Unified wrapper around a loaded LeRobot or local baseline policy."""
+
+    policy: PreTrainedPolicy | BCMLPPolicy
+    policy_type: str
+    is_lerobot: bool
+    env_preprocessor: Any
+    env_postprocessor: Any
+    preprocessor: Any
+    postprocessor: Any
+    scheduler_type: str | None
+    num_inference_steps: int | None
+    n_action_steps: int | None
+    temporal_ensemble_coeff: float | None
+
+
+def _get_git_commit() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip() or None
+    except Exception:
+        return None
+
+
+def _collect_provenance(device: str) -> HardwareProvenance:
+    gpu_name = (
+        torch.cuda.get_device_name(0)
+        if device.startswith("cuda") and torch.cuda.is_available()
+        else None
+    )
+    return HardwareProvenance(
+        device=device,
+        gpu_name=gpu_name,
+        torch_version=torch.__version__,
+        lerobot_version=importlib.metadata.version("lerobot"),
+        gym_pusht_version=importlib.metadata.version("gym-pusht"),
+        git_commit=_get_git_commit(),
+        timestamp_utc=dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+
+
+def _sync_if_cuda(device: str) -> None:
+    if device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def _is_replan_step(bundle: LoadedPolicyBundle) -> bool:
+    """Return True if the upcoming select_action call will trigger a model forward pass."""
+    if not bundle.is_lerobot:
+        return True
+    policy = bundle.policy
+    queues = getattr(policy, "_queues", None)
+    if isinstance(queues, dict) and ACTION in queues:
+        return len(queues[ACTION]) == 0
+    cfg = getattr(policy, "config", None)
+    if cfg is not None and getattr(cfg, "temporal_ensemble_coeff", None) is not None:
+        return True
+    action_queue = getattr(policy, "_action_queue", None)
+    if action_queue is not None:
+        return len(action_queue) == 0
+    return True
+
+
+def _assert_lerobot_overrides(
+    policy: PreTrainedPolicy | BCMLPPolicy,
+    policy_type: str,
+    *,
+    noise_scheduler: str | None,
+    num_inference_steps: int | None,
+    n_action_steps: int | None,
+    temporal_ensemble_coeff: float | None,
+) -> None:
+    """Fail fast if a requested eval-time override silently no-oped during policy construction."""
+    if policy_type == "diffusion":
+        diffusion_model = getattr(policy, "diffusion", None)
+        if diffusion_model is None:
+            raise RuntimeError("DiffusionPolicy missing expected `diffusion` submodule.")
+        if noise_scheduler is not None:
+            expected_cls = "DDIMScheduler" if noise_scheduler.upper() == "DDIM" else "DDPMScheduler"
+            actual_cls = type(diffusion_model.noise_scheduler).__name__
+            if actual_cls != expected_cls:
+                raise RuntimeError(
+                    f"Requested noise scheduler {expected_cls}, "
+                    f"but policy constructed {actual_cls}."
+                )
+        if num_inference_steps is not None:
+            actual_steps = getattr(diffusion_model, "num_inference_steps", None)
+            if actual_steps != num_inference_steps:
+                raise RuntimeError(
+                    f"Requested num_inference_steps={num_inference_steps}, "
+                    f"but policy constructed {actual_steps}."
+                )
+        if n_action_steps is not None:
+            queues = getattr(policy, "_queues", {})
+            actual_maxlen = queues[ACTION].maxlen if ACTION in queues else None
+            if actual_maxlen != n_action_steps:
+                raise RuntimeError(
+                    f"Requested n_action_steps={n_action_steps}, "
+                    f"but policy action queue maxlen is {actual_maxlen}."
+                )
+
+    if policy_type == "act":
+        if temporal_ensemble_coeff is not None:
+            if not hasattr(policy, "temporal_ensembler"):
+                raise RuntimeError(
+                    "Requested temporal_ensemble_coeff override, "
+                    "but ACTPolicy did not initialize `temporal_ensembler`."
+                )
+        elif n_action_steps is not None:
+            action_queue = getattr(policy, "_action_queue", None)
+            actual_maxlen = action_queue.maxlen if action_queue is not None else None
+            if actual_maxlen != n_action_steps:
+                raise RuntimeError(
+                    f"Requested n_action_steps={n_action_steps}, "
+                    f"but ACTPolicy `_action_queue` maxlen is {actual_maxlen}."
+                )
+
+
+def load_policy_bundle(
+    checkpoint_path: str | Path,
+    *,
+    device: str = "cuda",
+    noise_scheduler: str | None = None,
+    num_inference_steps: int | None = None,
+    n_action_steps: int | None = None,
+    temporal_ensemble_coeff: float | None = None,
+) -> LoadedPolicyBundle:
+    """Validate and load a LeRobot v0.7 checkpoint or local BC-MLP baseline."""
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError(f"Requested device {device!r}, but CUDA is unavailable.")
+
+    ckpt_path = Path(checkpoint_path)
+    kind = validate_checkpoint_dir(ckpt_path)
+
+    if kind == "bc_mlp":
+        if any(
+            v is not None
+            for v in (noise_scheduler, num_inference_steps, n_action_steps, temporal_ensemble_coeff)
+        ):
+            raise ValueError("Eval-time scheduler/chunk overrides are not supported for BC-MLP.")
+        bc_policy = BCMLPPolicy.from_pretrained(ckpt_path, device=device)
+        return LoadedPolicyBundle(
+            policy=bc_policy,
+            policy_type="bc_mlp",
+            is_lerobot=False,
+            env_preprocessor=None,
+            env_postprocessor=None,
+            preprocessor=None,
+            postprocessor=None,
+            scheduler_type=None,
+            num_inference_steps=None,
+            n_action_steps=1,
+            temporal_ensemble_coeff=None,
+        )
+
+    # LeRobot v0.7 pre-init PreTrainedConfig loading & mutation
+    policy_cfg = PreTrainedConfig.from_pretrained(ckpt_path)
+    policy_cfg.pretrained_path = ckpt_path
+    policy_cfg.device = device
+    policy_cfg.use_amp = False
+
+    if noise_scheduler is not None:
+        if not isinstance(policy_cfg, DiffusionConfig):
+            raise ValueError(
+                f"--noise-scheduler is only valid for diffusion policies, got {policy_cfg.type!r}"
+            )
+        normalized_sched = noise_scheduler.upper()
+        if normalized_sched not in {"DDPM", "DDIM"}:
+            raise ValueError(f"Unsupported noise scheduler: {noise_scheduler!r}")
+        policy_cfg.noise_scheduler_type = normalized_sched
+
+    if num_inference_steps is not None:
+        if not isinstance(policy_cfg, DiffusionConfig):
+            raise ValueError(
+                f"--num-inference-steps is only valid for diffusion policies, "
+                f"got {policy_cfg.type!r}"
+            )
+        policy_cfg.num_inference_steps = int(num_inference_steps)
+
+    if n_action_steps is not None:
+        if isinstance(policy_cfg, (DiffusionConfig, ACTConfig)):
+            policy_cfg.n_action_steps = int(n_action_steps)
+        else:
+            raise ValueError(f"Policy type {policy_cfg.type!r} has no `n_action_steps` override.")
+
+    if temporal_ensemble_coeff is not None:
+        if not isinstance(policy_cfg, ACTConfig):
+            raise ValueError(
+                f"--temporal-ensemble-coeff is only valid for ACT policies, got {policy_cfg.type!r}"
+            )
+        # ACTConfig requires n_action_steps == 1 when temporal_ensemble_coeff is enabled.
+        policy_cfg.n_action_steps = 1
+        policy_cfg.temporal_ensemble_coeff = float(temporal_ensemble_coeff)
+
+    policy_cls = get_policy_class(policy_cfg.type)
+    policy = policy_cls.from_pretrained(ckpt_path, config=policy_cfg)
+    policy.to(device)
+    policy.eval()
+
+    _assert_lerobot_overrides(
+        policy,
+        policy_cfg.type,
+        noise_scheduler=noise_scheduler,
+        num_inference_steps=num_inference_steps,
+        n_action_steps=n_action_steps,
+        temporal_ensemble_coeff=temporal_ensemble_coeff,
+    )
+
+    env_cfg = make_env_config("pusht")
+    env_preprocessor, env_postprocessor = make_env_pre_post_processors(
+        env_cfg=env_cfg, policy_cfg=policy_cfg
+    )
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=policy_cfg,
+        pretrained_path=ckpt_path,
+        preprocessor_overrides={"device_processor": {"device": device}},
+    )
+
+    resolved_scheduler: str | None = None
+    resolved_inference_steps: int | None = None
+    if policy_cfg.type == "diffusion":
+        resolved_scheduler = str(getattr(policy_cfg, "noise_scheduler_type", "DDPM"))
+        diffusion_model = getattr(policy, "diffusion", None)
+        if diffusion_model is not None:
+            resolved_inference_steps = int(diffusion_model.num_inference_steps)
+
+    resolved_n_action_steps = getattr(policy_cfg, "n_action_steps", None)
+    resolved_te_coeff = getattr(policy_cfg, "temporal_ensemble_coeff", None)
+
+    return LoadedPolicyBundle(
+        policy=policy,
+        policy_type=str(policy_cfg.type),
+        is_lerobot=True,
+        env_preprocessor=env_preprocessor,
+        env_postprocessor=env_postprocessor,
+        preprocessor=preprocessor,
+        postprocessor=postprocessor,
+        scheduler_type=resolved_scheduler,
+        num_inference_steps=resolved_inference_steps,
+        n_action_steps=int(resolved_n_action_steps)
+        if resolved_n_action_steps is not None
+        else None,
+        temporal_ensemble_coeff=(
+            float(resolved_te_coeff) if resolved_te_coeff is not None else None
+        ),
+    )
+
+
+def _make_pusht_env(
+    *,
+    max_episode_steps: int = DEFAULT_MAX_EPISODE_STEPS,
+    env_wrapper: Callable[[gym.Env], gym.Env] | None = None,
+) -> gym.Env:
+    env: gym.Env = gym.make(
+        "gym_pusht/PushT-v0",
+        obs_type="pixels_agent_pos",
+        render_mode="rgb_array",
+        visualization_width=384,
+        visualization_height=384,
+        max_episode_steps=max_episode_steps,
+    )
+    if env_wrapper is not None:
+        env = env_wrapper(env)
+    return env
+
+
+def _select_action_step(
+    bundle: LoadedPolicyBundle,
+    raw_obs: dict[str, np.ndarray],
+) -> np.ndarray:
+    """Run full preprocessing -> policy.select_action -> postprocessing for one step."""
+    obs: dict[str, Any] = preprocess_observation(raw_obs)
+    if isinstance(bundle.policy, BCMLPPolicy):
+        action: Tensor = bundle.policy.select_action(obs)
+        return np.asarray(action.to("cpu").numpy()[0], dtype=np.float32)
+
+    obs["task"] = [PUSHT_TASK_DESCRIPTION]
+    obs = bundle.env_preprocessor(obs)
+    obs = bundle.preprocessor(obs)
+    with torch.inference_mode():
+        policy_out = bundle.policy.select_action(obs)
+        action = transition_to_policy_action(policy_output_to_transition(policy_out))
+    action = bundle.postprocessor(action)
+    action_transition = bundle.env_postprocessor({ACTION: action})
+    final_action: Tensor = action_transition[ACTION]
+    return np.asarray(final_action.to("cpu").numpy()[0], dtype=np.float32)
+
+
+def _run_episode(
+    env: gym.Env,
+    bundle: LoadedPolicyBundle,
+    *,
+    seed: int,
+    device: str,
+    rng_mode: RngMode,
+    max_episode_steps: int,
+    record_frames: bool = False,
+) -> tuple[EpisodeResult, list[float], list[float], list[np.ndarray]]:
+    """Run a single deterministic PushT episode and return metrics + timings + optional frames."""
+    if rng_mode == "per-episode":
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
+    reset_fn = getattr(bundle.policy, "reset", None)
+    if callable(reset_fn):
+        reset_fn()
+    if bundle.is_lerobot:
+        bundle.preprocessor.reset()
+        bundle.postprocessor.reset()
+
+    raw_obs, _ = env.reset(seed=seed)
+    frames: list[np.ndarray] = []
+    if record_frames:
+        frame = env.render()
+        if isinstance(frame, np.ndarray):
+            frames.append(frame)
+
+    max_reward = 0.0
+    sum_reward = 0.0
+    success = False
+    steps = 0
+    forward_latencies_ms: list[float] = []
+    step_latencies_ms: list[float] = []
+
+    terminated = False
+    truncated = False
+
+    while not (terminated or truncated) and steps < max_episode_steps:
+        will_replan = _is_replan_step(bundle)
+
+        _sync_if_cuda(device)
+        t0 = time.perf_counter()
+        action_np = _select_action_step(bundle, raw_obs)
+        _sync_if_cuda(device)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        step_latencies_ms.append(elapsed_ms)
+        if will_replan:
+            forward_latencies_ms.append(elapsed_ms)
+
+        raw_obs, reward_raw, terminated, truncated, info = env.step(action_np)
+        reward = float(reward_raw)
+        max_reward = max(max_reward, reward)
+        sum_reward += reward
+        if bool(info.get("is_success", False)):
+            success = True
+        steps += 1
+
+        if record_frames:
+            frame = env.render()
+            if isinstance(frame, np.ndarray):
+                frames.append(frame)
+
+    episode_result = EpisodeResult(
+        seed=seed,
+        max_reward=max_reward,
+        sum_reward=sum_reward,
+        max_coverage=max_reward * PUSHT_SUCCESS_THRESHOLD,
+        success=success,
+        steps=max(1, steps),
+    )
+    return episode_result, forward_latencies_ms, step_latencies_ms, frames
+
+
+def _select_representative_episodes(episodes: Sequence[EpisodeResult]) -> dict[str, EpisodeResult]:
+    """Pick best, median, and worst episodes ordered by (success, max_reward, -steps)."""
+    ranked = sorted(
+        episodes,
+        key=lambda ep: (int(ep.success), ep.max_reward, -ep.steps, -ep.seed),
+    )
+    return {
+        "worst": ranked[0],
+        "median": ranked[len(ranked) // 2],
+        "best": ranked[-1],
+    }
+
+
+def _export_gifs(
+    env: gym.Env,
+    bundle: LoadedPolicyBundle,
+    episodes: Sequence[EpisodeResult],
+    *,
+    gif_dir: Path,
+    device: str,
+    rng_mode: RngMode,
+    max_episode_steps: int,
+    cached_frames: dict[int, list[np.ndarray]],
+) -> dict[str, str]:
+    gif_dir.mkdir(parents=True, exist_ok=True)
+    selected = _select_representative_episodes(episodes)
+    saved: dict[str, str] = {}
+    rendered_by_seed: dict[int, list[np.ndarray]] = dict(cached_frames)
+
+    for label, ep in selected.items():
+        if ep.seed not in rendered_by_seed:
+            _, _, _, frames = _run_episode(
+                env,
+                bundle,
+                seed=ep.seed,
+                device=device,
+                rng_mode=rng_mode,
+                max_episode_steps=max_episode_steps,
+                record_frames=True,
+            )
+            rendered_by_seed[ep.seed] = frames
+        out_file = gif_dir / f"{label}_seed{ep.seed}.gif"
+        imageio.mimsave(str(out_file), rendered_by_seed[ep.seed], fps=10, loop=0)
+        saved[label] = str(out_file)
+    return saved
+
+
+def evaluate_policy(
+    checkpoint_path: str | Path,
+    *,
+    run_id: str,
+    policy_name: str | None = None,
+    seeds: Sequence[int] | None = None,
+    device: str = "cuda",
+    rng_mode: RngMode = "per-episode",
+    noise_scheduler: str | None = None,
+    num_inference_steps: int | None = None,
+    n_action_steps: int | None = None,
+    temporal_ensemble_coeff: float | None = None,
+    max_episode_steps: int = DEFAULT_MAX_EPISODE_STEPS,
+    perturbation: PerturbationConfig | None = None,
+    env_wrapper: Callable[[gym.Env], gym.Env] | None = None,
+    output_json: str | Path | None = None,
+    save_gifs: bool = True,
+    gif_dir: str | Path | None = None,
+) -> EvalResult:
+    """Evaluate a policy deterministically on fixed PushT seeds and return validated EvalResult."""
+    seed_list = list(seeds) if seeds is not None else list(range(50))
+    if not seed_list:
+        raise ValueError("seeds must contain at least one episode seed.")
+
+    t_wall_start = time.perf_counter()
+
+    # In global mode, match upstream lerobot-eval RNG & cuDNN/TF32 setup before model load.
+    if rng_mode == "global":
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        set_seed(seed_list[0])
+
+    bundle = load_policy_bundle(
+        checkpoint_path,
+        device=device,
+        noise_scheduler=noise_scheduler,
+        num_inference_steps=num_inference_steps,
+        n_action_steps=n_action_steps,
+        temporal_ensemble_coeff=temporal_ensemble_coeff,
+    )
+
+    env = _make_pusht_env(max_episode_steps=max_episode_steps, env_wrapper=env_wrapper)
+
+    episodes: list[EpisodeResult] = []
+    all_forward_ms: list[float] = []
+    all_step_ms: list[float] = []
+    cached_frames: dict[int, list[np.ndarray]] = {}
+    record_during_eval = save_gifs and rng_mode == "global" and len(seed_list) <= 5
+
+    try:
+        with torch.no_grad():
+            for seed in seed_list:
+                ep_res, fwd_ms, stp_ms, frames = _run_episode(
+                    env,
+                    bundle,
+                    seed=seed,
+                    device=device,
+                    rng_mode=rng_mode,
+                    max_episode_steps=max_episode_steps,
+                    record_frames=record_during_eval,
+                )
+                episodes.append(ep_res)
+                all_forward_ms.extend(fwd_ms)
+                all_step_ms.extend(stp_ms)
+                if record_during_eval:
+                    cached_frames[seed] = frames
+
+            # Verify diffusion scheduler timesteps post-inference when explicitly overridden
+            if bundle.is_lerobot and bundle.policy_type == "diffusion" and num_inference_steps:
+                diffusion_model = getattr(bundle.policy, "diffusion", None)
+                if diffusion_model is not None:
+                    actual_len = len(diffusion_model.noise_scheduler.timesteps)
+                    if actual_len != num_inference_steps:
+                        raise RuntimeError(
+                            f"Expected {num_inference_steps} scheduler timesteps after inference, "
+                            f"got {actual_len}."
+                        )
+
+            gif_paths: dict[str, str] = {}
+            if save_gifs:
+                target_gif_dir = (
+                    Path(gif_dir) if gif_dir is not None else Path("assets/rollouts") / run_id
+                )
+                gif_paths = _export_gifs(
+                    env,
+                    bundle,
+                    episodes,
+                    gif_dir=target_gif_dir,
+                    device=device,
+                    rng_mode=rng_mode,
+                    max_episode_steps=max_episode_steps,
+                    cached_frames=cached_frames,
+                )
+    finally:
+        env.close()
+
+    # Exclude first warmup query/step when multiple observations exist.
+    steady_fwd = all_forward_ms[1:] if len(all_forward_ms) > 1 else all_forward_ms
+    steady_stp = all_step_ms[1:] if len(all_step_ms) > 1 else all_step_ms
+
+    fwd_p50 = float(np.percentile(steady_fwd, 50)) if steady_fwd else 0.0
+    fwd_p95 = float(np.percentile(steady_fwd, 95)) if steady_fwd else 0.0
+    amortized_ms = float(np.mean(steady_stp)) if steady_stp else 0.0
+
+    successes = [ep.success for ep in episodes]
+    max_rewards = [ep.max_reward for ep in episodes]
+    max_coverages = [ep.max_coverage for ep in episodes]
+    n_success = sum(successes)
+
+    result = EvalResult(
+        run_id=run_id,
+        policy_name=policy_name or run_id,
+        policy_type=bundle.policy_type,
+        checkpoint_path=str(checkpoint_path),
+        rng_mode=rng_mode,
+        scheduler_type=bundle.scheduler_type,
+        num_inference_steps=bundle.num_inference_steps,
+        n_action_steps=bundle.n_action_steps,
+        temporal_ensemble_coeff=bundle.temporal_ensemble_coeff,
+        perturbation=perturbation or PerturbationConfig(),
+        n_episodes=len(episodes),
+        seeds=seed_list,
+        success_rate=n_success / len(episodes),
+        success_ci95=wilson_ci(n_success, len(episodes)),
+        avg_max_reward=float(np.mean(max_rewards)),
+        avg_max_coverage=float(np.mean(max_coverages)),
+        near_miss_rate=compute_near_miss_rate(successes, max_rewards),
+        forward_latency_p50_ms=fwd_p50,
+        forward_latency_p95_ms=fwd_p95,
+        amortized_step_latency_ms=amortized_ms,
+        eval_wall_s=time.perf_counter() - t_wall_start,
+        gif_paths=gif_paths,
+        provenance=_collect_provenance(device),
+        episodes=episodes,
+    )
+
+    if output_json is not None:
+        out_path = Path(output_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(result.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    return result
