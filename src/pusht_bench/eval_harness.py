@@ -158,10 +158,28 @@ def _assert_lerobot_overrides(
 
     if policy_type == "act":
         if temporal_ensemble_coeff is not None:
-            if not hasattr(policy, "temporal_ensembler"):
+            ensembler = getattr(policy, "temporal_ensembler", None)
+            if ensembler is None:
                 raise RuntimeError(
                     "Requested temporal_ensemble_coeff override, "
                     "but ACTPolicy did not initialize `temporal_ensembler`."
+                )
+            actual_coeff = getattr(policy.config, "temporal_ensemble_coeff", None)
+            if actual_coeff is None or abs(float(actual_coeff) - temporal_ensemble_coeff) > 1e-9:
+                raise RuntimeError(
+                    f"Requested temporal_ensemble_coeff={temporal_ensemble_coeff}, "
+                    f"but ACTPolicy config has {actual_coeff}."
+                )
+            if getattr(policy.config, "n_action_steps", None) != 1:
+                raise RuntimeError(
+                    "Expected ACTPolicy config `n_action_steps == 1` with temporal ensembling, "
+                    f"got {getattr(policy.config, 'n_action_steps', None)}."
+                )
+            expected_chunk = getattr(policy.config, "chunk_size", None)
+            if getattr(ensembler, "chunk_size", None) != expected_chunk:
+                raise RuntimeError(
+                    f"Expected ACTTemporalEnsembler chunk_size={expected_chunk}, "
+                    f"got {getattr(ensembler, 'chunk_size', None)}."
                 )
         elif n_action_steps is not None:
             action_queue = getattr(policy, "_action_queue", None)
@@ -170,6 +188,11 @@ def _assert_lerobot_overrides(
                 raise RuntimeError(
                     f"Requested n_action_steps={n_action_steps}, "
                     f"but ACTPolicy `_action_queue` maxlen is {actual_maxlen}."
+                )
+            if getattr(policy.config, "n_action_steps", None) != n_action_steps:
+                raise RuntimeError(
+                    f"Requested n_action_steps={n_action_steps}, "
+                    f"but ACTPolicy config has {getattr(policy.config, 'n_action_steps', None)}."
                 )
 
 
@@ -235,7 +258,19 @@ def load_policy_bundle(
         policy_cfg.num_inference_steps = int(num_inference_steps)
 
     if n_action_steps is not None:
-        if isinstance(policy_cfg, (DiffusionConfig, ACTConfig)):
+        if isinstance(policy_cfg, ACTConfig):
+            if n_action_steps > policy_cfg.chunk_size:
+                raise ValueError(
+                    f"n_action_steps ({n_action_steps}) cannot exceed ACT chunk_size "
+                    f"({policy_cfg.chunk_size})."
+                )
+            policy_cfg.n_action_steps = int(n_action_steps)
+        elif isinstance(policy_cfg, DiffusionConfig):
+            if n_action_steps > policy_cfg.horizon:
+                raise ValueError(
+                    f"n_action_steps ({n_action_steps}) cannot exceed Diffusion horizon "
+                    f"({policy_cfg.horizon})."
+                )
             policy_cfg.n_action_steps = int(n_action_steps)
         else:
             raise ValueError(f"Policy type {policy_cfg.type!r} has no `n_action_steps` override.")
@@ -244,6 +279,10 @@ def load_policy_bundle(
         if not isinstance(policy_cfg, ACTConfig):
             raise ValueError(
                 f"--temporal-ensemble-coeff is only valid for ACT policies, got {policy_cfg.type!r}"
+            )
+        if n_action_steps is not None and n_action_steps != 1:
+            raise ValueError(
+                f"ACT temporal ensembling requires n_action_steps == 1, got {n_action_steps}."
             )
         # ACTConfig requires n_action_steps == 1 when temporal_ensemble_coeff is enabled.
         policy_cfg.n_action_steps = 1

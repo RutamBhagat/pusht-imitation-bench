@@ -1,0 +1,23 @@
+run_name: act_c100_default
+output_dir: outputs/act_c100_default
+policy_type: act
+dataset_repo_id: lerobot/pusht
+env_type: pusht
+device: cuda
+seed: 1000
+steps: 60000
+batch_size: 32
+save_freq: 10000
+env_eval_freq: 10000
+log_freq: 500
+num_workers: 4
+eval_n_episodes: 10
+eval_batch_size: 1
+eval_use_async_envs: false
+policy_args:
+  chunk_size: 100
+  n_action_steps: 100
+  optimizer_lr: 5.0e-5
+  optimizer_lr_backbone: 1.0e-5
+image_transforms:
+  enable: false
