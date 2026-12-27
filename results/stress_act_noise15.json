@@ -1,0 +1,498 @@
+{
+  "run_id": "stress_act_noise15",
+  "policy_name": "ACT (a=8) noise=15",
+  "policy_type": "act",
+  "checkpoint_path": "outputs/act_c20_a8_noaug/checkpoints/050000/pretrained_model",
+  "rng_mode": "per-episode",
+  "scheduler_type": null,
+  "num_inference_steps": null,
+  "n_action_steps": 8,
+  "temporal_ensemble_coeff": null,
+  "perturbation": {
+    "obs_delay": 0,
+    "delay_mode": "both",
+    "noise_std": 15.0,
+    "occlusion_px": 0
+  },
+  "n_episodes": 50,
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49
+  ],
+  "success_rate": 0.06,
+  "success_ci95": [
+    0.020614970348973985,
+    0.1621709168883817
+  ],
+  "avg_max_reward": 0.6149009734232065,
+  "avg_max_coverage": 0.584155924752046,
+  "near_miss_rate": 0.36,
+  "forward_latency_p50_ms": 2.6149954992433777,
+  "forward_latency_p95_ms": 2.708471450023353,
+  "amortized_step_latency_ms": 0.682789975088052,
+  "eval_wall_s": 37.01710961400022,
+  "gif_paths": {
+    "worst": "assets/rollouts/stress_act_noise15/worst_seed25.gif",
+    "median": "assets/rollouts/stress_act_noise15/median_seed41.gif",
+    "best": "assets/rollouts/stress_act_noise15/best_seed8.gif"
+  },
+  "provenance": {
+    "device": "cuda",
+    "gpu_name": "NVIDIA GeForce RTX 5080",
+    "torch_version": "2.14.1+cu130",
+    "lerobot_version": "0.7.1",
+    "gym_pusht_version": "0.1.8",
+    "git_commit": "72f07d4",
+    "timestamp_utc": "2026-12-27T16:52:16Z"
+  },
+  "episodes": [
+    {
+      "seed": 0,
+      "max_reward": 0.45298113383625244,
+      "sum_reward": 54.12652261318132,
+      "max_coverage": 0.4303320771444398,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 1,
+      "max_reward": 0.8844575230738978,
+      "sum_reward": 106.64777036117339,
+      "max_coverage": 0.8402346469202029,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 2,
+      "max_reward": 0.9842956009864726,
+      "sum_reward": 144.69710485496245,
+      "max_coverage": 0.935080820937149,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 3,
+      "max_reward": 0.9324390658563665,
+      "sum_reward": 106.32308846841089,
+      "max_coverage": 0.8858171125635481,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 4,
+      "max_reward": 0.8462450384581388,
+      "sum_reward": 119.28029275624007,
+      "max_coverage": 0.8039327865352318,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 5,
+      "max_reward": 0.9858407058443892,
+      "sum_reward": 121.96974099133664,
+      "max_coverage": 0.9365486705521697,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 6,
+      "max_reward": 0.5745120166970907,
+      "sum_reward": 30.438727232855573,
+      "max_coverage": 0.5457864158622362,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 7,
+      "max_reward": 0.9319336501200938,
+      "sum_reward": 121.30402823735277,
+      "max_coverage": 0.8853369676140891,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 8,
+      "max_reward": 1.0,
+      "sum_reward": 87.79388995697263,
+      "max_coverage": 0.95,
+      "success": true,
+      "steps": 228
+    },
+    {
+      "seed": 9,
+      "max_reward": 0.0,
+      "sum_reward": 0.0,
+      "max_coverage": 0.0,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 10,
+      "max_reward": 1.0,
+      "sum_reward": 82.05208294294214,
+      "max_coverage": 0.95,
+      "success": true,
+      "steps": 272
+    },
+    {
+      "seed": 11,
+      "max_reward": 0.9116734763984068,
+      "sum_reward": 125.327483766021,
+      "max_coverage": 0.8660898025784864,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 12,
+      "max_reward": 0.8427450756707238,
+      "sum_reward": 150.52363027550146,
+      "max_coverage": 0.8006078218871875,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 13,
+      "max_reward": 0.5571300522165151,
+      "sum_reward": 119.01823982095478,
+      "max_coverage": 0.5292735496056894,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 14,
+      "max_reward": 0.9638797536746473,
+      "sum_reward": 225.4800333476237,
+      "max_coverage": 0.9156857659909149,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 15,
+      "max_reward": 0.3888379987687937,
+      "sum_reward": 43.32744289765264,
+      "max_coverage": 0.369396098830354,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 16,
+      "max_reward": 0.019496189473782604,
+      "sum_reward": 0.43257788515097295,
+      "max_coverage": 0.018521380000093474,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 17,
+      "max_reward": 0.0,
+      "sum_reward": 0.0,
+      "max_coverage": 0.0,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 18,
+      "max_reward": 0.9952797566491499,
+      "sum_reward": 144.66142113455663,
+      "max_coverage": 0.9455157688166924,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 19,
+      "max_reward": 0.1702242103436303,
+      "sum_reward": 2.7734021151665003,
+      "max_coverage": 0.1617129998264488,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 20,
+      "max_reward": 0.8948796300691584,
+      "sum_reward": 79.07327619791798,
+      "max_coverage": 0.8501356485657005,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 21,
+      "max_reward": 0.9610011541925078,
+      "sum_reward": 223.37356434555704,
+      "max_coverage": 0.9129510964828823,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 22,
+      "max_reward": 0.17903125473066525,
+      "sum_reward": 10.661635598891149,
+      "max_coverage": 0.17007969199413198,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 23,
+      "max_reward": 0.5863276018011813,
+      "sum_reward": 80.71620207596204,
+      "max_coverage": 0.5570112217111222,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 24,
+      "max_reward": 0.953008118785643,
+      "sum_reward": 120.42422922404923,
+      "max_coverage": 0.9053577128463608,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 25,
+      "max_reward": 0.0,
+      "sum_reward": 0.0,
+      "max_coverage": 0.0,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 26,
+      "max_reward": 0.6680190532686081,
+      "sum_reward": 110.41019900965975,
+      "max_coverage": 0.6346181006051776,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 27,
+      "max_reward": 0.4748098044304702,
+      "sum_reward": 45.74598141815108,
+      "max_coverage": 0.4510693142089467,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 28,
+      "max_reward": 0.0001061688940993966,
+      "sum_reward": 0.00040593052589530553,
+      "max_coverage": 0.00010086044939442676,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 29,
+      "max_reward": 0.9527786840193718,
+      "sum_reward": 185.6935964670033,
+      "max_coverage": 0.9051397498184032,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 30,
+      "max_reward": 0.48909206348951006,
+      "sum_reward": 27.334854750476843,
+      "max_coverage": 0.46463746031503456,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 31,
+      "max_reward": 0.9057554052971164,
+      "sum_reward": 174.55441452627315,
+      "max_coverage": 0.8604676350322605,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 32,
+      "max_reward": 0.9741317871180343,
+      "sum_reward": 218.3289388935501,
+      "max_coverage": 0.9254251977621325,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 33,
+      "max_reward": 0.1991157411925031,
+      "sum_reward": 10.522597758051376,
+      "max_coverage": 0.18915995413287795,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 34,
+      "max_reward": 0.32684395323049276,
+      "sum_reward": 8.839704198270892,
+      "max_coverage": 0.3105017555689681,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 35,
+      "max_reward": 0.3276294009681089,
+      "sum_reward": 6.20971493305241,
+      "max_coverage": 0.31124793091970343,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 36,
+      "max_reward": 0.9599455175487619,
+      "sum_reward": 221.36896235223452,
+      "max_coverage": 0.9119482416713237,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 37,
+      "max_reward": 0.47838485870102304,
+      "sum_reward": 14.547753042741002,
+      "max_coverage": 0.4544656157659719,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 38,
+      "max_reward": 0.21804956560597277,
+      "sum_reward": 2.3777268616077913,
+      "max_coverage": 0.20714708732567413,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 39,
+      "max_reward": 0.38653722820399045,
+      "sum_reward": 43.49714554494631,
+      "max_coverage": 0.36721036679379093,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 40,
+      "max_reward": 0.0011328343703469904,
+      "sum_reward": 0.007744756986715506,
+      "max_coverage": 0.0010761926518296407,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 41,
+      "max_reward": 0.827602691981408,
+      "sum_reward": 160.8516860001678,
+      "max_coverage": 0.7862225573823376,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 42,
+      "max_reward": 0.9743432919887755,
+      "sum_reward": 149.2574174729306,
+      "max_coverage": 0.9256261273893366,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 43,
+      "max_reward": 0.16636187840260758,
+      "sum_reward": 4.816189398102504,
+      "max_coverage": 0.1580437844824772,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 44,
+      "max_reward": 0.5471379333986888,
+      "sum_reward": 105.87352759946342,
+      "max_coverage": 0.5197810367287543,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 45,
+      "max_reward": 0.8872726561408549,
+      "sum_reward": 130.08591453517516,
+      "max_coverage": 0.8429090233338121,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 46,
+      "max_reward": 0.9606726259501028,
+      "sum_reward": 183.73976053086915,
+      "max_coverage": 0.9126389946525977,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 47,
+      "max_reward": 0.16408988700075386,
+      "sum_reward": 27.011485734993872,
+      "max_coverage": 0.15588539265071616,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 48,
+      "max_reward": 0.8390166323112132,
+      "sum_reward": 131.553443500921,
+      "max_coverage": 0.7970658006956525,
+      "success": false,
+      "steps": 300
+    },
+    {
+      "seed": 49,
+      "max_reward": 1.0,
+      "sum_reward": 97.26995037724198,
+      "max_coverage": 0.95,
+      "success": true,
+      "steps": 255
+    }
+  ]
+}

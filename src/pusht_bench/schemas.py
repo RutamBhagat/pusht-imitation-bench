@@ -33,6 +33,11 @@ class PerturbationConfig(BaseModel):
     noise_std: float = Field(default=0.0, ge=0.0)
     occlusion_px: int = Field(default=0, ge=0)
 
+    @property
+    def is_active(self) -> bool:
+        """Return True if any deployment perturbation is enabled."""
+        return self.obs_delay > 0 or self.noise_std > 0.0 or self.occlusion_px > 0
+
 
 class EpisodeResult(BaseModel):
     """Metrics recorded for a single closed-loop PushT episode."""

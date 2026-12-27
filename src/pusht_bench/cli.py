@@ -15,7 +15,7 @@ from rich.table import Table
 
 from pusht_bench.baselines.bc_mlp import train_bc_mlp
 from pusht_bench.eval_harness import DEFAULT_MAX_EPISODE_STEPS, evaluate_policy
-from pusht_bench.schemas import RngMode, TrainRecipe
+from pusht_bench.schemas import DelayMode, PerturbationConfig, RngMode, TrainRecipe
 
 app = typer.Typer(
     name="pusht-bench",
@@ -136,6 +136,25 @@ def eval_cmd(
         float | None,
         typer.Option("--temporal-ensemble-coeff", help="ACT temporal ensembling coeff override."),
     ] = None,
+    obs_delay: Annotated[
+        int,
+        typer.Option("--obs-delay", min=0, help="Observation delay in environment steps (0=none)."),
+    ] = 0,
+    delay_mode: Annotated[
+        DelayMode,
+        typer.Option(
+            "--delay-mode",
+            help="Delay modality: both (image+agent_pos) or vision (image only).",
+        ),
+    ] = "both",
+    noise_std: Annotated[
+        float,
+        typer.Option("--noise-std", min=0.0, help="Gaussian pixel noise std in [0, 255] units."),
+    ] = 0.0,
+    occlusion_px: Annotated[
+        int,
+        typer.Option("--occlusion-px", min=0, help="Side length of random black occlusion square."),
+    ] = 0,
     max_episode_steps: Annotated[
         int,
         typer.Option("--max-episode-steps", min=1),
@@ -157,6 +176,12 @@ def eval_cmd(
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     resolved_json = output_json if output_json is not None else Path("results") / f"{run_id}.json"
     seeds = list(range(start_seed, start_seed + n_episodes))
+    perturbation = PerturbationConfig(
+        obs_delay=obs_delay,
+        delay_mode=delay_mode,
+        noise_std=noise_std,
+        occlusion_px=occlusion_px,
+    )
 
     result = evaluate_policy(
         checkpoint_path=checkpoint_path,
@@ -170,6 +195,7 @@ def eval_cmd(
         n_action_steps=n_action_steps,
         temporal_ensemble_coeff=temporal_ensemble_coeff,
         max_episode_steps=max_episode_steps,
+        perturbation=perturbation,
         output_json=resolved_json,
         save_gifs=save_gifs,
         gif_dir=gif_dir,
@@ -180,6 +206,12 @@ def eval_cmd(
     table.add_column("Value")
     ci_low, ci_high = result.success_ci95
     table.add_row("Policy Type", result.policy_type)
+    if perturbation.is_active:
+        table.add_row(
+            "Perturbation",
+            f"delay={perturbation.obs_delay} ({perturbation.delay_mode}), "
+            f"noise_std={perturbation.noise_std}, occlusion_px={perturbation.occlusion_px}",
+        )
     table.add_row(
         "Success Rate (95% Wilson CI)",
         f"{result.success_rate * 100:.1f}% [{ci_low * 100:.1f}%, {ci_high * 100:.1f}%]",

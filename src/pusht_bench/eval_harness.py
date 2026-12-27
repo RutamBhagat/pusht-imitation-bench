@@ -32,9 +32,11 @@ from lerobot.policies import (
 from lerobot.processor import policy_output_to_transition, transition_to_policy_action
 from lerobot.utils.constants import ACTION
 from lerobot.utils.random_utils import set_seed
+from PIL import Image
 from torch import Tensor
 
 from pusht_bench.baselines.bc_mlp import BCMLPPolicy
+from pusht_bench.perturbations import PerturbedPushTWrapper, render_comparison_frame
 from pusht_bench.schemas import (
     EpisodeResult,
     EvalResult,
@@ -421,6 +423,7 @@ def _run_episode(
     rng_mode: RngMode,
     max_episode_steps: int,
     record_frames: bool = False,
+    composite_policy_view: bool = False,
 ) -> tuple[EpisodeResult, list[float], list[float], list[np.ndarray]]:
     """Run a single deterministic PushT episode and return metrics + timings + optional frames."""
     if rng_mode == "per-episode":
@@ -440,7 +443,10 @@ def _run_episode(
     if record_frames:
         frame = env.render()
         if isinstance(frame, np.ndarray):
-            frames.append(frame)
+            if composite_policy_view and "pixels" in raw_obs:
+                frames.append(render_comparison_frame(frame, raw_obs["pixels"]))
+            else:
+                frames.append(frame)
 
     max_reward = 0.0
     sum_reward = 0.0
@@ -476,7 +482,10 @@ def _run_episode(
         if record_frames:
             frame = env.render()
             if isinstance(frame, np.ndarray):
-                frames.append(frame)
+                if composite_policy_view and "pixels" in raw_obs:
+                    frames.append(render_comparison_frame(frame, raw_obs["pixels"]))
+                else:
+                    frames.append(frame)
 
     episode_result = EpisodeResult(
         seed=seed,
@@ -502,6 +511,30 @@ def _select_representative_episodes(episodes: Sequence[EpisodeResult]) -> dict[s
     }
 
 
+def _write_gif(frames: Sequence[np.ndarray], out_file: Path, *, compact: bool = False) -> None:
+    """Write rollout frames to GIF; downsample/quantize noisy rollouts to keep repo lightweight."""
+    if not compact or len(frames) <= 2:
+        imageio.mimsave(str(out_file), list(frames), fps=10, loop=0)
+        return
+    sampled = list(frames[::2])
+    if sampled[-1] is not frames[-1]:
+        sampled.append(frames[-1])
+    pil_frames = [
+        Image.fromarray(f[:, :, :3]).quantize(
+            colors=32, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE
+        )
+        for f in sampled
+    ]
+    pil_frames[0].save(
+        out_file,
+        save_all=True,
+        append_images=pil_frames[1:],
+        duration=200,
+        loop=0,
+        optimize=True,
+    )
+
+
 def _export_gifs(
     env: gym.Env,
     bundle: LoadedPolicyBundle,
@@ -512,6 +545,8 @@ def _export_gifs(
     rng_mode: RngMode,
     max_episode_steps: int,
     cached_frames: dict[int, list[np.ndarray]],
+    composite_policy_view: bool = False,
+    compact_gifs: bool = False,
 ) -> dict[str, str]:
     gif_dir.mkdir(parents=True, exist_ok=True)
     selected = _select_representative_episodes(episodes)
@@ -528,10 +563,11 @@ def _export_gifs(
                 rng_mode=rng_mode,
                 max_episode_steps=max_episode_steps,
                 record_frames=True,
+                composite_policy_view=composite_policy_view,
             )
             rendered_by_seed[ep.seed] = frames
         out_file = gif_dir / f"{label}_seed{ep.seed}.gif"
-        imageio.mimsave(str(out_file), rendered_by_seed[ep.seed], fps=10, loop=0)
+        _write_gif(rendered_by_seed[ep.seed], out_file, compact=compact_gifs)
         saved[label] = str(out_file)
     return saved
 
@@ -578,13 +614,19 @@ def evaluate_policy(
         temporal_ensemble_coeff=temporal_ensemble_coeff,
     )
 
-    env = _make_pusht_env(max_episode_steps=max_episode_steps, env_wrapper=env_wrapper)
+    resolved_perturbation = perturbation or PerturbationConfig()
+    resolved_wrapper = env_wrapper
+    if resolved_wrapper is None and resolved_perturbation.is_active:
+        resolved_wrapper = lambda e: PerturbedPushTWrapper(e, resolved_perturbation)  # noqa: E731
+
+    env = _make_pusht_env(max_episode_steps=max_episode_steps, env_wrapper=resolved_wrapper)
 
     episodes: list[EpisodeResult] = []
     all_forward_ms: list[float] = []
     all_step_ms: list[float] = []
     cached_frames: dict[int, list[np.ndarray]] = {}
     record_during_eval = save_gifs and rng_mode == "global" and len(seed_list) <= 5
+    composite_policy_view = resolved_perturbation.is_active
 
     try:
         with torch.no_grad():
@@ -597,6 +639,7 @@ def evaluate_policy(
                     rng_mode=rng_mode,
                     max_episode_steps=max_episode_steps,
                     record_frames=record_during_eval,
+                    composite_policy_view=composite_policy_view,
                 )
                 episodes.append(ep_res)
                 all_forward_ms.extend(fwd_ms)
@@ -630,6 +673,8 @@ def evaluate_policy(
                     rng_mode=rng_mode,
                     max_episode_steps=max_episode_steps,
                     cached_frames=cached_frames,
+                    composite_policy_view=composite_policy_view,
+                    compact_gifs=resolved_perturbation.noise_std > 0.0,
                 )
     finally:
         env.close()
@@ -657,7 +702,7 @@ def evaluate_policy(
         num_inference_steps=bundle.num_inference_steps,
         n_action_steps=bundle.n_action_steps,
         temporal_ensemble_coeff=bundle.temporal_ensemble_coeff,
-        perturbation=perturbation or PerturbationConfig(),
+        perturbation=resolved_perturbation,
         n_episodes=len(episodes),
         seeds=seed_list,
         success_rate=n_success / len(episodes),
