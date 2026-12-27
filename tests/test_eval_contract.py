@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 import torch
 
-from pusht_bench.eval_harness import evaluate_policy
 from pusht_bench.schemas import (
     CheckpointValidationError,
     EpisodeResult,
@@ -333,14 +332,29 @@ def test_eval_harness_matches_lerobot_eval_parity(tmp_path: Path) -> None:
     upstream_episodes = upstream_info["per_task"][0]["metrics"]["per_episode"]
     assert len(upstream_episodes) == 2
 
-    harness_result = evaluate_policy(
-        checkpoint_path=SMOKE_CHECKPOINT,
-        run_id="parity_smoke",
-        seeds=[0, 1],
-        device="cuda",
-        rng_mode="global",
-        save_gifs=False,
-    )
+    # Run pusht-bench eval in a fresh subprocess matching lerobot-eval's clean cuDNN state
+    harness_json = tmp_path / "parity_smoke.json"
+    harness_cmd = [
+        str(Path(sys.executable).parent / "pusht-bench"),
+        "eval",
+        str(SMOKE_CHECKPOINT),
+        "--run-id",
+        "parity_smoke",
+        "--n-episodes",
+        "2",
+        "--start-seed",
+        "0",
+        "--device",
+        "cuda",
+        "--rng-mode",
+        "global",
+        "--no-save-gifs",
+        "--output-json",
+        str(harness_json),
+    ]
+    harness_proc = subprocess.run(harness_cmd, check=True, capture_output=True, text=True)
+    assert harness_proc.returncode == 0
+    harness_result = EvalResult.model_validate_json(harness_json.read_text(encoding="utf-8"))
 
     assert len(harness_result.episodes) == 2
     for up_ep, hr_ep in zip(upstream_episodes, harness_result.episodes, strict=True):

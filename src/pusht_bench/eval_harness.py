@@ -140,6 +140,30 @@ def _assert_lerobot_overrides(
                     f"Requested noise scheduler {expected_cls}, "
                     f"but policy constructed {actual_cls}."
                 )
+            sched_cfg = diffusion_model.noise_scheduler.config
+            policy_cfg = getattr(policy, "config", None)
+            if isinstance(policy_cfg, DiffusionConfig):
+                preserved_fields = (
+                    "num_train_timesteps",
+                    "beta_start",
+                    "beta_end",
+                    "beta_schedule",
+                    "clip_sample",
+                    "clip_sample_range",
+                    "prediction_type",
+                )
+                for field_name in preserved_fields:
+                    expected_val = getattr(policy_cfg, field_name)
+                    actual_val = (
+                        sched_cfg[field_name]
+                        if isinstance(sched_cfg, dict)
+                        else getattr(sched_cfg, field_name)
+                    )
+                    if actual_val != expected_val:
+                        raise RuntimeError(
+                            f"Noise scheduler override failed to preserve {field_name}: "
+                            f"expected {expected_val!r}, got {actual_val!r}."
+                        )
         if num_inference_steps is not None:
             actual_steps = getattr(diffusion_model, "num_inference_steps", None)
             if actual_steps != num_inference_steps:
@@ -255,7 +279,13 @@ def load_policy_bundle(
                 f"--num-inference-steps is only valid for diffusion policies, "
                 f"got {policy_cfg.type!r}"
             )
-        policy_cfg.num_inference_steps = int(num_inference_steps)
+        requested_steps = int(num_inference_steps)
+        if requested_steps < 1 or requested_steps > policy_cfg.num_train_timesteps:
+            raise ValueError(
+                f"num_inference_steps ({requested_steps}) must be in "
+                f"[1, {policy_cfg.num_train_timesteps}]."
+            )
+        policy_cfg.num_inference_steps = requested_steps
 
     if n_action_steps is not None:
         if isinstance(policy_cfg, ACTConfig):
@@ -574,14 +604,15 @@ def evaluate_policy(
                 if record_during_eval:
                     cached_frames[seed] = frames
 
-            # Verify diffusion scheduler timesteps post-inference when explicitly overridden
-            if bundle.is_lerobot and bundle.policy_type == "diffusion" and num_inference_steps:
+            # Verify diffusion scheduler timesteps post-inference on every Diffusion run
+            if bundle.is_lerobot and bundle.policy_type == "diffusion":
                 diffusion_model = getattr(bundle.policy, "diffusion", None)
-                if diffusion_model is not None:
+                expected_steps = bundle.num_inference_steps
+                if diffusion_model is not None and expected_steps is not None:
                     actual_len = len(diffusion_model.noise_scheduler.timesteps)
-                    if actual_len != num_inference_steps:
+                    if actual_len != expected_steps:
                         raise RuntimeError(
-                            f"Expected {num_inference_steps} scheduler timesteps after inference, "
+                            f"Expected {expected_steps} scheduler timesteps after inference, "
                             f"got {actual_len}."
                         )
 

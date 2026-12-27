@@ -135,6 +135,8 @@ class ImageTransformsRecipe(BaseModel):
 
 def _format_cli_value(value: Any) -> str:
     """Serialize a Python scalar/container to a draccus-compatible CLI value."""
+    if value is None:
+        return "null"
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (list, dict)):
