@@ -1,0 +1,105 @@
+[project]
+name = "pusht-imitation-bench"
+version = "0.1.0"
+description = "Controlled closed-loop benchmark comparing BC-MLP, ACT, and Diffusion Policy on PushT with LeRobot v0.7."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "lerobot[diffusion]>=0.7.1,<0.8.0",
+    "gym-pusht>=0.1.8,<0.2.0",
+    "pygame-ce>=2.5.8,<2.6.0",
+    "pydantic>=2.0",
+    "pyyaml>=6.0",
+    "typer>=0.15",
+    "rich>=13.0",
+    "matplotlib>=3.9",
+    "seaborn>=0.13",
+    "imageio>=2.35",
+    "scipy>=1.14",
+]
+
+[project.optional-dependencies]
+train = [
+    "lerobot[pusht,training,evaluation]>=0.7.1,<0.8.0",
+    "torchcodec; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'arm64')",
+]
+cpu = [
+    "torch",
+    "torchvision",
+]
+cu130 = [
+    "torch",
+    "torchvision",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.11",
+    "ty>=1.5,<2",
+    "pytest>=8.3",
+]
+
+[project.scripts]
+pusht-bench = "pusht_bench.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "pusht_bench"
+
+[tool.uv]
+exclude-dependencies = ["pygame"]
+conflicts = [
+    [
+        { extra = "cpu" },
+        { extra = "cu130" },
+    ],
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { index = "pytorch-cu130", extra = "cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+torchvision = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { index = "pytorch-cu130", extra = "cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+torchcodec = [
+    { index = "pytorch-cpu", extra = "train", marker = "sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'arm64')" },
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ty.rules]
+import-not-found = "ignore"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "gpu: tests requiring an active CUDA GPU",
+]
