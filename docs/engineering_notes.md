@@ -141,3 +141,45 @@ A chronological record of non-obvious failures, silent misconfigurations, and fa
 - **Symptom 1 (GitHub push):** Initial `gh repo create --push` failed with `refusing to allow an OAuth App to create or update workflow .github/workflows/ci.yml without workflow scope` because the local `gh` OAuth token held `repo, gist, read:org` without `workflow`. Switching the remote to SSH (`git@github.com:RutamBhagat/pusht-imitation-bench.git`) pushed `main` cleanly and triggered `CI (CPU-Only)`, which passed in `70s`.
 - **Symptom 2 (Colab `.ipynb` → GitHub rendering):** Executing `notebooks/demo_eval.ipynb` on a Colab Tesla T4 runtime (`PyTorch 2.14.1+cu130`, 6/6 cells passed with zero `torchcodec`/`pygame` errors: `Diffusion DDIM-20` `4/5` vs. `ACT` `1/5` clean; `1/5` vs. `0/5` at `obs_delay=2`) injected `metadata.widgets` and `application/vnd.jupyter.widget-view+json` outputs from `huggingface_hub` download progress bars—which causes GitHub's nbconvert renderer to reject the notebook with *"the 'state' key is missing from 'metadata.widgets'"*.
 - **Fix:** Stripped `metadata.widgets` and `widget-view+json` progress-bar outputs before committing the executed `notebooks/demo_eval.ipynb` (`1.72 MB`) while preserving all stdout streams, the rendered Markdown summary table, and all 4 base64 inline rollout GIFs.
+
+---
+
+## 7. Inference-Time Real-Time Chunking (RTC) for $\epsilon$-Prediction Diffusion (Slice 7)
+
+### 7.1 LeRobot v0.7.1 `RTCProcessor` Flow-Matching-only scope & detached-forward VJP bug
+- **Symptom / Risk:** Upstream `lerobot/policies/rtc/modeling_rtc.py` (`RTCProcessor`) is written exclusively for Flow-Matching velocity policies (`x1_t = x_t - time * v_t`), is not wired into `DiffusionPolicy` (`huggingface/lerobot` [#3869](https://github.com/huggingface/lerobot/issues/3869)), and contains a subtle autograd bug on lines 211–218:
+  ```python
+  with torch.enable_grad():
+      v_t = original_denoise_step_partial(x_t)
+      x_t.requires_grad_(True)
+      x1_t = x_t - time * v_t
+      ...
+      correction = torch.autograd.grad(x1_t, x_t, grad_outputs)[0]
+  ```
+  Because `x_t.requires_grad_(True)` is called *after* `original_denoise_step_partial(x_t)`, `v_t` is detached from `x_t`, zeroing out the network Jacobian $\partial v_\theta / \partial x_t$. In VP-diffusion ($\hat{x}_0 = (x_t - \sqrt{1-\bar{\alpha}_t}\epsilon_\theta)/\sqrt{\bar{\alpha}_t}$), a detached U-Net fails in two ways: (1) it leaves $\partial \hat{x}_0 / \partial x_t = \frac{1}{\sqrt{\bar{\alpha}_t}} I$ (`16×` too large at `t=95` instead of cancelling via Tweedie's MMSE Jacobian $\approx \sqrt{\bar{\alpha}_t} I$), and (2) it propagates **zero** gradient across the 1D Conv U-Net receptive field into unconstrained future timesteps (`W == 0`).
+- **Sources:**
+  - Installed `lerobot/policies/rtc/modeling_rtc.py` (v0.7.1) and `huggingface/lerobot` [#3869](https://github.com/huggingface/lerobot/issues/3869)
+  - Black, Galliker & Levine, *Real-Time Execution of Action Chunking Flow Policies* (NeurIPS 2025, [arXiv:2506.07339](https://arxiv.org/abs/2506.07339); [`Physical-Intelligence/real-time-chunking-kinetix`](https://github.com/Physical-Intelligence/real-time-chunking-kinetix))
+  - Song et al., *Pseudoinverse-Guided Diffusion Models for Inverse Problems* ($\Pi\text{GDM}$, ICLR 2023)
+- **Fix:** Implemented `sample_guided_ddim()` and `DiffusionRTCController` in `src/pusht_bench/rtc.py` setting `x_in = sample.detach().requires_grad_(True)` *before* invoking `unet(x_in, t_batch, global_cond=cond)` and computing exact VP score-to-$\epsilon$ $\Pi\text{GDM}$ guidance.
+- **Verification:** `test_pigdm_autograd_vjp_propagates_through_unet_and_zero_guidance_matches_ddim` in `tests/test_rtc.py` explicitly compares true VJP against the detached-U-Net bug, asserting non-zero gradients on `W[8] == 0.0` future indices (`> 1e-4` vs. `0.0` for detached) and bit-identical output when `prev_chunk=None` or `max_guidance_weight=0.0`.
+
+### 7.2 VP-DDIM $\epsilon$-space score guidance vs. direct $x_{t-1}$ step guidance
+- **Diagnostic Probe:** Before running closed-loop rollouts, we probed two $\Pi\text{GDM}$ VP-DDIM formulations on a real PushT chunk transition (`seed=1000`, `d=2`, `DDIM-20`):
+  1. **VP score-to-$\epsilon$ guidance (`DDIMScheduler.step` native):** With posterior variance $r_t^2 = 1 - \bar{\alpha}_t$, $\nabla_{x_t}\log p_t(y\mid x_t) = r_t^{-2} g$, yielding $\tilde{\epsilon}_\theta = \epsilon_\theta - w_t\,g$ with clipped weight $w_t = \min\!\left(\beta,\, \frac{1}{\sqrt{1 - \bar{\alpha}_t}}\right)$ passed directly into `DDIMScheduler.step`. On a real transition, seam jump dropped **-52% to -57%** (`0.0686 → 0.0329` at $\beta=2.5$, `0.0295` at $\beta=5.0$) while keeping actions strictly on-manifold (`[-0.53, 0.66]`), and only started over-steering above $\beta=10.0$ (`0.0432`), matching Black et al. Appendix A.2.
+  2. **Direct $x_{t-1}$ step (`x_{t-1} += β√ᾱ_t g`, Song et al. Alg. 1):** At $\beta \in [1.0, 5.0]$, clamping the prefix directly on the final `t=0` step drove prefix error to `0.0118` *without* letting the U-Net smooth the adjacent future step `start + d`, actually **increasing** chunk-boundary jump from `0.0686` → `0.0966–0.1174`.
+- **Decision:** Adopted native VP $\epsilon$-space score guidance (`pigdm_guidance_weight`) in `src/pusht_bench/rtc.py`.
+
+### 7.3 `torch.inference_mode()` autograd incompatibility & non-tensor preprocessed keys
+- **Symptom 1 (`torch.inference_mode()`):** `eval_harness.py`'s existing `_select_action_step` wrapped policy calls in `with torch.inference_mode():`. Inside `inference_mode()`, `torch.enable_grad()` cannot record autograd graphs on inference tensors.
+  - **Fix:** Bypassed `torch.inference_mode()` when `rtc_controller is not None` (outer loop uses `torch.no_grad()`, inside which `torch.enable_grad()` cleanly constructs the U-Net VJP graph).
+- **Symptom 2 (`AttributeError: 'float' object has no attribute 'detach'`):** During the first GPU sanity check of `DiffusionRTCController(mode="sync", inference_delay=2)`, `_clone_obs_dict` assumed every key in the preprocessed observation dictionary was a `Tensor`, failing on non-tensor metadata preserved by LeRobot's preprocessor pipeline.
+  - **Fix:** Guarded cloning with `v.detach().clone() if isinstance(v, Tensor) else v`, after which `sync d=2` matched Slice 5's `stress_diffusion_delay2_both.json` to `diff = 0.00e+00` across seeds `0..2` (and across all 50 seeds `0..49`: `48.0%`, `0.8906`).
+
+### 7.4 Leak-free validation calibration (`seeds 1000..1009`) & closed-loop `N=50` RTC findings
+- **Validation Calibration (`d=2, 3` on disjoint seeds `1000..1009`):** Sweeping $\beta \in \{1.0, 2.5, 5.0\}$ on `1000..1009` before touching `0..49` yielded mean validation success: **`β=1.0` (`75.0%`, `80%`/`70%`)** > `β=5.0` (`55.0%`, `50%`/`60%`, highest reward `0.9587` and lowest jump `14.58`/`17.06 px`) > `β=2.5` (`50.0%`, `40%`/`60%`), vs. `async_naive` (`60.0%`), `sync` (`50.0%`), and `async_repaint` (`40.0%`). Locked `β = 1.0` strictly from validation success before running `0..49`.
+- **50-Seed Benchmark Takeaways (`0..49`, frozen `DDIM-20` EMA, `s=8`):**
+  - **Eliminates delay-induced collapse:** `Async ΠGDM RTC (β=1.0)` holds success flat at **`70.0% / 68.0% / 72.0%`** across `d = 1, 2, 3`, beating `Sync Delayed` (`50.0% / 48.0% / 32.0%`) by **`+40.0 pp`** at `d = 3` (`23/3` discordant wins, McNemar $p = 8.80 \times 10^{-5}$, $\Delta\text{reward} = +0.1097\;[+0.0401, +0.1810]$) and beating `Async Naive` (`72.0% / 64.0% / 52.0%`) by **`+20.0 pp`** at `d = 3` ($p = 0.0525$) while cutting near-misses in half (`20%` vs `40%`) and reducing chunk-boundary jump (`-1.19 px [-2.04, -0.32]` at `d=3`; `-1.11 px [-1.89, -0.35]` at `d=2`).
+  - **Why `Sync d=1` has a smaller raw jump (`7.43 px`) than `Async d=1` (`13.12 px`):** Under `d=1` synchronous lag, the delayed policy replans from a 1-step stale state and outputs a lagged position closer to the agent's just-executed position rather than advancing cleanly ahead; as delay grows to `d=3`, stale overshoots flip this (`Sync 20.96 px` vs. `ΠGDM RTC 19.17 px`, $\Delta = -2.20\text{ px}\;[-3.60, -0.73]$).
+  - **VJP latency overhead (`1.97×`):** Backpropagating through the 76M 1D U-Net across all 20 DDIM steps raises chunk-query p95 latency from `46.9 ms` (`Sync`/`Async Naive`) and `51.7 ms` (`RePaint`, `1.10×`) to **`92.2–92.6 ms`** (`1.97×`) — still inside the `100 ms` 10 Hz control tick, though with only `~7 ms` headroom.
+

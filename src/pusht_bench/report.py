@@ -62,6 +62,22 @@ STRESS_DIFFUSION_IDS: tuple[str, ...] = (
     "stress_diffusion_occlusion24",
 )
 
+RTC_BENCHMARK_IDS: tuple[str, ...] = (
+    "rtc_sync_d0",
+    "rtc_sync_d1",
+    "rtc_sync_d2",
+    "rtc_sync_d3",
+    "rtc_async_naive_d1",
+    "rtc_async_naive_d2",
+    "rtc_async_naive_d3",
+    "rtc_async_repaint_d1",
+    "rtc_async_repaint_d2",
+    "rtc_async_repaint_d3",
+    "rtc_async_pigdm_d1",
+    "rtc_async_pigdm_d2",
+    "rtc_async_pigdm_d3",
+)
+
 DISPLAY_LABELS: dict[str, str] = {
     "bc_mlp_clean": "BC-MLP (SpatialSoftmax)",
     "act_c100_default_clean": "ACT (c=100, a=100)",
@@ -87,6 +103,19 @@ DISPLAY_LABELS: dict[str, str] = {
     "stress_diffusion_delay2_vision": "Diffusion DDIM-20 (delay=2, vision)",
     "stress_diffusion_noise15": "Diffusion DDIM-20 (noise σ=15)",
     "stress_diffusion_occlusion24": "Diffusion DDIM-20 (occlusion 24×24)",
+    "rtc_sync_d0": "Sync Delayed (d=0, clean)",
+    "rtc_sync_d1": "Sync Delayed (d=1)",
+    "rtc_sync_d2": "Sync Delayed (d=2)",
+    "rtc_sync_d3": "Sync Delayed (d=3)",
+    "rtc_async_naive_d1": "Async Naive (d=1)",
+    "rtc_async_naive_d2": "Async Naive (d=2)",
+    "rtc_async_naive_d3": "Async Naive (d=3)",
+    "rtc_async_repaint_d1": "Async RePaint (d=1)",
+    "rtc_async_repaint_d2": "Async RePaint (d=2)",
+    "rtc_async_repaint_d3": "Async RePaint (d=3)",
+    "rtc_async_pigdm_d1": "Async PiGDM RTC (d=1, β=1.0)",
+    "rtc_async_pigdm_d2": "Async PiGDM RTC (d=2, β=1.0)",
+    "rtc_async_pigdm_d3": "Async PiGDM RTC (d=3, β=1.0)",
 }
 
 # Okabe-Ito colorblind-safe palette.
@@ -220,6 +249,48 @@ PAIRED_TEST_SPECS: tuple[tuple[str, str, str, str], ...] = (
         "stress_act_occlusion24",
         "stress",
     ),
+    (
+        "RTC: PiGDM vs Sync (d=1)",
+        "rtc_async_pigdm_d1",
+        "rtc_sync_d1",
+        "rtc",
+    ),
+    (
+        "RTC: PiGDM vs Sync (d=2)",
+        "rtc_async_pigdm_d2",
+        "rtc_sync_d2",
+        "rtc",
+    ),
+    (
+        "RTC: PiGDM vs Sync (d=3)",
+        "rtc_async_pigdm_d3",
+        "rtc_sync_d3",
+        "rtc",
+    ),
+    (
+        "RTC: Async Naive vs Sync (d=3)",
+        "rtc_async_naive_d3",
+        "rtc_sync_d3",
+        "rtc",
+    ),
+    (
+        "RTC: Hard RePaint vs Sync (d=3)",
+        "rtc_async_repaint_d3",
+        "rtc_sync_d3",
+        "rtc",
+    ),
+    (
+        "RTC: PiGDM vs Async Naive (d=3)",
+        "rtc_async_pigdm_d3",
+        "rtc_async_naive_d3",
+        "rtc",
+    ),
+    (
+        "RTC: PiGDM vs Hard RePaint (d=3)",
+        "rtc_async_pigdm_d3",
+        "rtc_async_repaint_d3",
+        "rtc",
+    ),
 )
 
 
@@ -249,6 +320,12 @@ class RunSummaryRow:
     delay_mode: str
     noise_std: float
     occlusion_px: int
+    execution_mode: str = "sync"
+    inference_delay: int = 0
+    rtc_guidance_weight: float | None = None
+    rtc_schedule: str | None = None
+    mean_boundary_jump: float | None = None
+    p95_boundary_jump: float | None = None
 
 
 @dataclass(frozen=True)
@@ -334,6 +411,12 @@ def summarize_run(result: EvalResult) -> RunSummaryRow:
         delay_mode=result.perturbation.delay_mode,
         noise_std=result.perturbation.noise_std,
         occlusion_px=result.perturbation.occlusion_px,
+        execution_mode=result.execution_mode,
+        inference_delay=result.inference_delay,
+        rtc_guidance_weight=result.rtc_guidance_weight,
+        rtc_schedule=result.rtc_schedule,
+        mean_boundary_jump=result.mean_boundary_jump,
+        p95_boundary_jump=result.p95_boundary_jump,
     )
 
 
@@ -1128,6 +1211,252 @@ def plot_perturbation_robustness(results: dict[str, EvalResult], out_path: Path)
     plt.close(fig)
 
 
+def plot_rtc_delay_mitigation(results: dict[str, EvalResult], out_path: Path) -> None:
+    """Plot 2-panel Slice 7 RTC figure: Success vs Delay (d=0..3) and Smoothness/Latency."""
+    _apply_pub_style()
+    required = [
+        "rtc_sync_d0",
+        "rtc_sync_d1",
+        "rtc_sync_d2",
+        "rtc_sync_d3",
+        "rtc_async_naive_d1",
+        "rtc_async_naive_d2",
+        "rtc_async_naive_d3",
+        "rtc_async_repaint_d1",
+        "rtc_async_repaint_d2",
+        "rtc_async_repaint_d3",
+        "rtc_async_pigdm_d1",
+        "rtc_async_pigdm_d2",
+        "rtc_async_pigdm_d3",
+    ]
+    if not all(rid in results for rid in required):
+        raise ValueError("Missing RTC benchmark runs for rtc_delay_mitigation.png")
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(14.0, 5.6), gridspec_kw={"width_ratios": [1.08, 1.0]}
+    )
+
+    # Panel A: Success Rate across simulated inference delay d in {0, 1, 2, 3}
+    delays = np.array([0, 1, 2, 3], dtype=np.float64)
+    series_specs = [
+        (
+            ["rtc_sync_d0", "rtc_sync_d1", "rtc_sync_d2", "rtc_sync_d3"],
+            "Sync Delayed (46.9 ms p95)",
+            COLOR_BC,
+            "o",
+            ":",
+            -0.06,
+        ),
+        (
+            ["rtc_sync_d0", "rtc_async_naive_d1", "rtc_async_naive_d2", "rtc_async_naive_d3"],
+            "Async Naive (46.9 ms p95)",
+            COLOR_DIFF_LIGHT,
+            "s",
+            "--",
+            -0.02,
+        ),
+        (
+            [
+                "rtc_sync_d0",
+                "rtc_async_repaint_d1",
+                "rtc_async_repaint_d2",
+                "rtc_async_repaint_d3",
+            ],
+            "Async RePaint (51.7 ms p95)",
+            COLOR_ACT,
+            "^",
+            "-.",
+            0.02,
+        ),
+        (
+            ["rtc_sync_d0", "rtc_async_pigdm_d1", "rtc_async_pigdm_d2", "rtc_async_pigdm_d3"],
+            "Async ΠGDM RTC, β=1.0 (92.4 ms p95)",
+            COLOR_DIFF_TEAL,
+            "D",
+            "-",
+            0.06,
+        ),
+    ]
+
+    for ids, label, color, marker, ls, x_off in series_specs:
+        xs = np.array([0.0] + [d + x_off for d in (1.0, 2.0, 3.0)])
+        ys = [results[rid].success_rate * 100.0 for rid in ids]
+        ylo = [(results[rid].success_rate - results[rid].success_ci95[0]) * 100.0 for rid in ids]
+        yhi = [(results[rid].success_ci95[1] - results[rid].success_rate) * 100.0 for rid in ids]
+        ax1.errorbar(
+            xs,
+            ys,
+            yerr=[ylo, yhi],
+            label=label,
+            color=color,
+            marker=marker,
+            linestyle=ls,
+            linewidth=2.3 if color == COLOR_DIFF_TEAL else 1.9,
+            markersize=7.2 if color == COLOR_DIFF_TEAL else 6.4,
+            capsize=3.8,
+            zorder=5 if color == COLOR_DIFF_TEAL else 4,
+        )
+
+    # Annotate key d=3 recovery endpoints cleanly
+    r_sync3 = results["rtc_sync_d3"]
+    r_naive3 = results["rtc_async_naive_d3"]
+    r_rtc3 = results["rtc_async_pigdm_d3"]
+    mc_sync = mcnemar_exact(
+        [e.success for e in r_rtc3.episodes], [e.success for e in r_sync3.episodes]
+    )
+    ax1.annotate(
+        f"ΠGDM RTC: {r_rtc3.success_rate * 100:.0f}%\n"
+        f"(+{(r_rtc3.success_rate - r_sync3.success_rate) * 100:.0f} pp vs Sync, "
+        f"{_format_p_value(mc_sync.p_value)})",
+        (3.06, r_rtc3.success_rate * 100.0),
+        xytext=(-170, 44),
+        textcoords="offset points",
+        fontsize=8.3,
+        fontweight="bold",
+        color="#065F46",
+        bbox={"boxstyle": "round,pad=0.3", "facecolor": "#ECFDF5", "edgecolor": COLOR_DIFF_TEAL},
+        arrowprops={"arrowstyle": "->", "color": COLOR_DIFF_TEAL, "lw": 1.2},
+    )
+    ax1.annotate(
+        f"Sync: {r_sync3.success_rate * 100:.0f}%",
+        (2.94, r_sync3.success_rate * 100.0),
+        xytext=(-68, -24),
+        textcoords="offset points",
+        fontsize=8.3,
+        fontweight="bold",
+        color="#475569",
+        arrowprops={"arrowstyle": "->", "color": COLOR_BC, "lw": 1.0},
+    )
+    ax1.annotate(
+        f"Naive: {r_naive3.success_rate * 100:.0f}%",
+        (2.98, r_naive3.success_rate * 100.0),
+        xytext=(-78, -14),
+        textcoords="offset points",
+        fontsize=8.2,
+        color="#B45309",
+    )
+
+    ax1.set_xticks(delays)
+    ax1.set_xticklabels(
+        [
+            "d=0\n(0 ms)",
+            "d=1\n(100 ms)",
+            "d=2\n(200 ms)",
+            "d=3\n(300 ms)",
+        ]
+    )
+    ax1.set_xlim(-0.3, 3.45)
+    ax1.set_ylim(10.0, 103.0)
+    ax1.set_xlabel("Simulated Inference Delay d (steps at 10 Hz)")
+    ax1.set_ylabel("Closed-Loop Success Rate (%) — 95% Wilson CI")
+    ax1.set_title("A. Delay Mitigation on Frozen Diffusion EMA (Zero Retraining)")
+    ax1.legend(loc="lower left", frameon=True, framealpha=0.94, fontsize=8.3)
+
+    # Panel B: Chunk-Boundary Action Jump (mean px, with p95 annotations) & VJP Latency Trade-off
+    x = np.arange(3)  # d=1, d=2, d=3
+    width = 0.20
+    method_bars = [
+        ("Sync Delayed", ["rtc_sync_d1", "rtc_sync_d2", "rtc_sync_d3"], COLOR_BC, -1.5 * width),
+        (
+            "Async Naive",
+            ["rtc_async_naive_d1", "rtc_async_naive_d2", "rtc_async_naive_d3"],
+            COLOR_DIFF_LIGHT,
+            -0.5 * width,
+        ),
+        (
+            "Async RePaint",
+            ["rtc_async_repaint_d1", "rtc_async_repaint_d2", "rtc_async_repaint_d3"],
+            COLOR_ACT,
+            0.5 * width,
+        ),
+        (
+            "Async ΠGDM RTC",
+            ["rtc_async_pigdm_d1", "rtc_async_pigdm_d2", "rtc_async_pigdm_d3"],
+            COLOR_DIFF_TEAL,
+            1.5 * width,
+        ),
+    ]
+
+    for mlabel, rids, color, offset in method_bars:
+        means = [float(results[rid].mean_boundary_jump or 0.0) for rid in rids]
+        bars = ax2.bar(
+            x + offset,
+            means,
+            width=width,
+            color=color,
+            edgecolor="#1F2937",
+            linewidth=0.75,
+            label=mlabel,
+            zorder=3,
+        )
+        for bar, val in zip(bars, means, strict=True):
+            ax2.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                val + 0.45,
+                f"{val:.1f}",
+                ha="center",
+                va="bottom",
+                fontsize=7.6,
+                color="#111827",
+                fontweight="bold" if color == COLOR_DIFF_TEAL else "normal",
+            )
+
+    if results["rtc_sync_d0"].mean_boundary_jump is not None:
+        clean_jump = float(results["rtc_sync_d0"].mean_boundary_jump)
+        ax2.axhline(
+            clean_jump,
+            color="#6B7280",
+            linestyle="--",
+            linewidth=1.2,
+            zorder=2,
+            label=f"Clean d=0 baseline ({clean_jump:.1f} px)",
+        )
+
+    avg_p95_sync = float(
+        np.mean([results[f"rtc_sync_d{d}"].forward_latency_p95_ms for d in (1, 2, 3)])
+    )
+    avg_p95_rep = float(
+        np.mean([results[f"rtc_async_repaint_d{d}"].forward_latency_p95_ms for d in (1, 2, 3)])
+    )
+    avg_p95_rtc = float(
+        np.mean([results[f"rtc_async_pigdm_d{d}"].forward_latency_p95_ms for d in (1, 2, 3)])
+    )
+    ax2.text(
+        0.03,
+        0.96,
+        "Chunk-Query Latency p95 (100 ms 10 Hz budget):\n"
+        f"• Sync / Async Naive:  {avg_p95_sync:.1f} ms  (1.00×)\n"
+        f"• Async RePaint:       {avg_p95_rep:.1f} ms  ({avg_p95_rep / avg_p95_sync:.2f}×)\n"
+        f"• Async ΠGDM RTC:      {avg_p95_rtc:.1f} ms  ({avg_p95_rtc / avg_p95_sync:.2f}× VJP)",
+        transform=ax2.transAxes,
+        ha="left",
+        va="top",
+        fontsize=8.1,
+        color="#1F2937",
+        bbox={"boxstyle": "round,pad=0.38", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1"},
+    )
+
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(["d=1 (100 ms)", "d=2 (200 ms)", "d=3 (300 ms)"])
+    ax2.set_ylim(0.0, 29.5)
+    ax2.set_xlabel("Simulated Inference Delay d")
+    ax2.set_ylabel("Mean Chunk-Boundary Action Jump ||Δa||₂ (px)")
+    ax2.set_title("B. Chunk-Boundary Smoothness & VJP Latency Trade-off")
+    ax2.legend(loc="upper right", frameon=True, framealpha=0.94, fontsize=7.9)
+    ax2.xaxis.grid(False)
+
+    fig.suptitle(
+        "Inference-Time Real-Time Chunking (RTC) on Frozen Diffusion EMA DDIM-20 (N = 50 Seeds)",
+        fontsize=12.8,
+        fontweight="bold",
+        y=0.99,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+
+
 def render_markdown_tables(report: BenchmarkReport) -> str:
     """Render reproducible GitHub-flavored Markdown tables strictly from report data."""
     lines: list[str] = []
@@ -1211,6 +1540,35 @@ def render_markdown_tables(report: BenchmarkReport) -> str:
                 f"{ra.avg_max_reward:.4f} ({ra.near_miss_rate * 100:.0f}%) | "
                 f"**{rd.success_rate * 100:.1f}%** {ci_d} | "
                 f"{rd.avg_max_reward:.4f} ({rd.near_miss_rate * 100:.0f}%) |"
+            )
+
+    if all(rid in report.runs for rid in RTC_BENCHMARK_IDS):
+        lines.append("")
+        lines.append(
+            "### Inference-Time Real-Time Chunking (RTC) Delay Mitigation "
+            "(Frozen Diffusion EMA DDIM-20, `s=8`, `β=1.0`, `N=50`)"
+        )
+        lines.append("")
+        lines.append(
+            "| Execution Mode & Delay | Success Rate (95% Wilson CI) | Avg Max Reward (Cov) "
+            "| Near-Miss (≥0.85) | Boundary Jump (mean / p95) | Chunk Query p95 |"
+        )
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
+        for rid in RTC_BENCHMARK_IDS:
+            r = report.runs[rid]
+            ci = f"[{r.success_ci_low * 100:.1f}%, {r.success_ci_high * 100:.1f}%]"
+            jmp = (
+                f"{r.mean_boundary_jump:.2f} / {r.p95_boundary_jump:.2f} px"
+                if r.mean_boundary_jump is not None and r.p95_boundary_jump is not None
+                else "n/a"
+            )
+            lines.append(
+                f"| {r.label} | "
+                f"**{r.success_rate * 100:.1f}%** {ci} | "
+                f"{r.avg_max_reward:.4f} ({r.avg_max_coverage * 100:.1f}%) | "
+                f"{r.near_miss_rate * 100:.1f}% | "
+                f"{jmp} | "
+                f"{r.forward_latency_p95_ms:.2f} ms |"
             )
 
     lines.append("")
@@ -1300,6 +1658,11 @@ def generate_report(
         pert_path = fig_dir / "perturbation_robustness.png"
         plot_perturbation_robustness(results, pert_path)
         figure_paths["perturbation_robustness"] = str(pert_path)
+
+    if all(rid in results for rid in RTC_BENCHMARK_IDS):
+        rtc_path = fig_dir / "rtc_delay_mitigation.png"
+        plot_rtc_delay_mitigation(results, rtc_path)
+        figure_paths["rtc_delay_mitigation"] = str(rtc_path)
 
     resolved_summary = (
         Path(summary_json_out) if summary_json_out is not None else res_dir / "report_summary.json"

@@ -67,6 +67,7 @@ def test_generate_report_creates_all_figures_and_matches_stats(tmp_path: Path) -
         "reward_ecdf.png",
         "latency_pareto.png",
         "perturbation_robustness.png",
+        "rtc_delay_mitigation.png",
     )
     for fname in expected_figs:
         fpath = fig_dir / fname
@@ -124,4 +125,5 @@ def test_report_cli_runs_cleanly_on_cpu(tmp_path: Path) -> None:
     assert proc.returncode == 0
     assert (fig_dir / "benchmark_comparison.png").is_file()
     assert (fig_dir / "perturbation_robustness.png").is_file()
+    assert (fig_dir / "rtc_delay_mitigation.png").is_file()
     assert summary_json.is_file()

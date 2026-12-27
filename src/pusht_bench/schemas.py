@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 RngMode = Literal["per-episode", "global"]
 DelayMode = Literal["both", "vision"]
 CheckpointKind = Literal["lerobot", "bc_mlp"]
+ExecutionMode = Literal["sync", "async_naive", "async_repaint", "async_rtc"]
+RtcSchedule = Literal["exp", "linear", "zeros"]
 
 
 class CheckpointValidationError(ValueError):
@@ -50,6 +52,8 @@ class EpisodeResult(BaseModel):
     max_coverage: float = Field(ge=0.0)
     success: bool
     steps: int = Field(ge=1)
+    mean_boundary_jump: float | None = Field(default=None, ge=0.0)
+    n_chunk_switches: int | None = Field(default=None, ge=0)
 
 
 class HardwareProvenance(BaseModel):
@@ -80,6 +84,10 @@ class EvalResult(BaseModel):
     num_inference_steps: int | None = None
     n_action_steps: int | None = None
     temporal_ensemble_coeff: float | None = None
+    execution_mode: ExecutionMode = "sync"
+    inference_delay: int = Field(default=0, ge=0)
+    rtc_guidance_weight: float | None = Field(default=None, ge=0.0)
+    rtc_schedule: RtcSchedule | None = None
     perturbation: PerturbationConfig = Field(default_factory=PerturbationConfig)
     n_episodes: int = Field(ge=1)
     seeds: list[int]
@@ -91,6 +99,8 @@ class EvalResult(BaseModel):
     forward_latency_p50_ms: float = Field(ge=0.0)
     forward_latency_p95_ms: float = Field(ge=0.0)
     amortized_step_latency_ms: float = Field(ge=0.0)
+    mean_boundary_jump: float | None = Field(default=None, ge=0.0)
+    p95_boundary_jump: float | None = Field(default=None, ge=0.0)
     eval_wall_s: float = Field(ge=0.0)
     gif_paths: dict[str, str] = Field(default_factory=dict)
     provenance: HardwareProvenance

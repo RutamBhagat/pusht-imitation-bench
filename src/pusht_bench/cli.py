@@ -16,7 +16,14 @@ from rich.table import Table
 from pusht_bench.baselines.bc_mlp import train_bc_mlp
 from pusht_bench.eval_harness import DEFAULT_MAX_EPISODE_STEPS, evaluate_policy
 from pusht_bench.report import CORE_BENCHMARK_IDS, generate_report, render_markdown_tables
-from pusht_bench.schemas import DelayMode, PerturbationConfig, RngMode, TrainRecipe
+from pusht_bench.schemas import (
+    DelayMode,
+    ExecutionMode,
+    PerturbationConfig,
+    RngMode,
+    RtcSchedule,
+    TrainRecipe,
+)
 
 app = typer.Typer(
     name="pusht-bench",
@@ -137,6 +144,36 @@ def eval_cmd(
         float | None,
         typer.Option("--temporal-ensemble-coeff", help="ACT temporal ensembling coeff override."),
     ] = None,
+    execution_mode: Annotated[
+        ExecutionMode,
+        typer.Option(
+            "--execution-mode",
+            help="Chunk execution mode: sync, async_naive, async_repaint, or async_rtc.",
+        ),
+    ] = "sync",
+    inference_delay: Annotated[
+        int,
+        typer.Option(
+            "--inference-delay",
+            min=0,
+            help="Simulated inference delay d in environment steps (0=none).",
+        ),
+    ] = 0,
+    rtc_guidance_weight: Annotated[
+        float | None,
+        typer.Option(
+            "--rtc-guidance-weight",
+            min=0.0,
+            help="Max PiGDM guidance weight beta for async_rtc (default 2.5).",
+        ),
+    ] = None,
+    rtc_schedule: Annotated[
+        RtcSchedule | None,
+        typer.Option(
+            "--rtc-schedule",
+            help="Prefix weight decay schedule for async_rtc: exp, linear, or zeros.",
+        ),
+    ] = None,
     obs_delay: Annotated[
         int,
         typer.Option("--obs-delay", min=0, help="Observation delay in environment steps (0=none)."),
@@ -195,6 +232,10 @@ def eval_cmd(
         num_inference_steps=num_inference_steps,
         n_action_steps=n_action_steps,
         temporal_ensemble_coeff=temporal_ensemble_coeff,
+        execution_mode=execution_mode,
+        inference_delay=inference_delay,
+        rtc_guidance_weight=rtc_guidance_weight,
+        rtc_schedule=rtc_schedule,
         max_episode_steps=max_episode_steps,
         perturbation=perturbation,
         output_json=resolved_json,
@@ -207,6 +248,13 @@ def eval_cmd(
     table.add_column("Value")
     ci_low, ci_high = result.success_ci95
     table.add_row("Policy Type", result.policy_type)
+    if result.execution_mode != "sync" or result.inference_delay > 0:
+        rtc_desc = f"{result.execution_mode}, d={result.inference_delay}"
+        if result.rtc_guidance_weight is not None:
+            rtc_desc += f", beta={result.rtc_guidance_weight}"
+        if result.rtc_schedule is not None:
+            rtc_desc += f", sched={result.rtc_schedule}"
+        table.add_row("Execution Mode", rtc_desc)
     if perturbation.is_active:
         table.add_row(
             "Perturbation",
@@ -225,6 +273,11 @@ def eval_cmd(
         f"{result.forward_latency_p50_ms:.2f} ms / {result.forward_latency_p95_ms:.2f} ms",
     )
     table.add_row("Amortized Step Latency", f"{result.amortized_step_latency_ms:.2f} ms/step")
+    if result.mean_boundary_jump is not None and result.p95_boundary_jump is not None:
+        table.add_row(
+            "Boundary Jump (mean / p95)",
+            f"{result.mean_boundary_jump:.2f} px / {result.p95_boundary_jump:.2f} px",
+        )
     table.add_row("Result JSON", str(resolved_json))
     console.print(table)
 

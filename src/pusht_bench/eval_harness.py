@@ -37,12 +37,15 @@ from torch import Tensor
 
 from pusht_bench.baselines.bc_mlp import BCMLPPolicy
 from pusht_bench.perturbations import PerturbedPushTWrapper, render_comparison_frame
+from pusht_bench.rtc import DiffusionRTCController, compute_boundary_jump
 from pusht_bench.schemas import (
     EpisodeResult,
     EvalResult,
+    ExecutionMode,
     HardwareProvenance,
     PerturbationConfig,
     RngMode,
+    RtcSchedule,
     validate_checkpoint_dir,
 )
 from pusht_bench.stats import PUSHT_SUCCESS_THRESHOLD, compute_near_miss_rate, wilson_ci
@@ -395,23 +398,39 @@ def _make_pusht_env(
 def _select_action_step(
     bundle: LoadedPolicyBundle,
     raw_obs: dict[str, np.ndarray],
-) -> np.ndarray:
-    """Run full preprocessing -> policy.select_action -> postprocessing for one step."""
+    *,
+    rtc_controller: DiffusionRTCController | None = None,
+) -> tuple[np.ndarray, bool, bool]:
+    """Run preprocessing -> policy/RTC -> postprocessing; return (action, did_infer, did_switch)."""
     obs: dict[str, Any] = preprocess_observation(raw_obs)
     if isinstance(bundle.policy, BCMLPPolicy):
         action: Tensor = bundle.policy.select_action(obs)
-        return np.asarray(action.to("cpu").numpy()[0], dtype=np.float32)
+        return np.asarray(action.to("cpu").numpy()[0], dtype=np.float32), True, False
 
     obs["task"] = [PUSHT_TASK_DESCRIPTION]
     obs = bundle.env_preprocessor(obs)
     obs = bundle.preprocessor(obs)
+
+    if rtc_controller is not None:
+        # Must NOT enter torch.inference_mode() here because PiGDM RTC enables autograd for VJPs.
+        action, step_meta = rtc_controller.step(obs)
+        action = bundle.postprocessor(action)
+        action_transition = bundle.env_postprocessor({ACTION: action})
+        final_action: Tensor = action_transition[ACTION]
+        return (
+            np.asarray(final_action.to("cpu").numpy()[0], dtype=np.float32),
+            step_meta.did_infer,
+            step_meta.did_switch,
+        )
+
+    will_replan = _is_replan_step(bundle)
     with torch.inference_mode():
         policy_out = bundle.policy.select_action(obs)
         action = transition_to_policy_action(policy_output_to_transition(policy_out))
     action = bundle.postprocessor(action)
     action_transition = bundle.env_postprocessor({ACTION: action})
-    final_action: Tensor = action_transition[ACTION]
-    return np.asarray(final_action.to("cpu").numpy()[0], dtype=np.float32)
+    final_action = action_transition[ACTION]
+    return np.asarray(final_action.to("cpu").numpy()[0], dtype=np.float32), will_replan, will_replan
 
 
 def _run_episode(
@@ -422,10 +441,11 @@ def _run_episode(
     device: str,
     rng_mode: RngMode,
     max_episode_steps: int,
+    rtc_controller: DiffusionRTCController | None = None,
     record_frames: bool = False,
     composite_policy_view: bool = False,
-) -> tuple[EpisodeResult, list[float], list[float], list[np.ndarray]]:
-    """Run a single deterministic PushT episode and return metrics + timings + optional frames."""
+) -> tuple[EpisodeResult, list[float], list[float], list[float], list[np.ndarray]]:
+    """Run a single deterministic PushT episode and return metrics, timings, jumps, and frames."""
     if rng_mode == "per-episode":
         torch.manual_seed(seed)
         if torch.cuda.is_available():
@@ -434,6 +454,8 @@ def _run_episode(
     reset_fn = getattr(bundle.policy, "reset", None)
     if callable(reset_fn):
         reset_fn()
+    if rtc_controller is not None:
+        rtc_controller.reset()
     if bundle.is_lerobot:
         bundle.preprocessor.reset()
         bundle.postprocessor.reset()
@@ -454,22 +476,27 @@ def _run_episode(
     steps = 0
     forward_latencies_ms: list[float] = []
     step_latencies_ms: list[float] = []
+    boundary_jumps_px: list[float] = []
+    prev_action_np: np.ndarray | None = None
 
     terminated = False
     truncated = False
 
     while not (terminated or truncated) and steps < max_episode_steps:
-        will_replan = _is_replan_step(bundle)
-
         _sync_if_cuda(device)
         t0 = time.perf_counter()
-        action_np = _select_action_step(bundle, raw_obs)
+        action_np, did_infer, did_switch = _select_action_step(
+            bundle, raw_obs, rtc_controller=rtc_controller
+        )
         _sync_if_cuda(device)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         step_latencies_ms.append(elapsed_ms)
-        if will_replan:
+        if did_infer:
             forward_latencies_ms.append(elapsed_ms)
+        if did_switch and prev_action_np is not None and (bundle.n_action_steps or 1) > 1:
+            boundary_jumps_px.append(compute_boundary_jump(prev_action_np, action_np))
+        prev_action_np = action_np
 
         raw_obs, reward_raw, terminated, truncated, info = env.step(action_np)
         reward = float(reward_raw)
@@ -487,6 +514,12 @@ def _run_episode(
                 else:
                     frames.append(frame)
 
+    ep_mean_jump = float(np.mean(boundary_jumps_px)) if boundary_jumps_px else None
+    ep_switches = (
+        len(boundary_jumps_px)
+        if (rtc_controller is not None or (bundle.n_action_steps or 1) > 1)
+        else None
+    )
     episode_result = EpisodeResult(
         seed=seed,
         max_reward=max_reward,
@@ -494,8 +527,10 @@ def _run_episode(
         max_coverage=max_reward * PUSHT_SUCCESS_THRESHOLD,
         success=success,
         steps=max(1, steps),
+        mean_boundary_jump=ep_mean_jump,
+        n_chunk_switches=ep_switches,
     )
-    return episode_result, forward_latencies_ms, step_latencies_ms, frames
+    return episode_result, forward_latencies_ms, step_latencies_ms, boundary_jumps_px, frames
 
 
 def _select_representative_episodes(episodes: Sequence[EpisodeResult]) -> dict[str, EpisodeResult]:
@@ -545,6 +580,7 @@ def _export_gifs(
     rng_mode: RngMode,
     max_episode_steps: int,
     cached_frames: dict[int, list[np.ndarray]],
+    rtc_controller: DiffusionRTCController | None = None,
     composite_policy_view: bool = False,
     compact_gifs: bool = False,
 ) -> dict[str, str]:
@@ -555,13 +591,14 @@ def _export_gifs(
 
     for label, ep in selected.items():
         if ep.seed not in rendered_by_seed:
-            _, _, _, frames = _run_episode(
+            _, _, _, _, frames = _run_episode(
                 env,
                 bundle,
                 seed=ep.seed,
                 device=device,
                 rng_mode=rng_mode,
                 max_episode_steps=max_episode_steps,
+                rtc_controller=rtc_controller,
                 record_frames=True,
                 composite_policy_view=composite_policy_view,
             )
@@ -584,6 +621,10 @@ def evaluate_policy(
     num_inference_steps: int | None = None,
     n_action_steps: int | None = None,
     temporal_ensemble_coeff: float | None = None,
+    execution_mode: ExecutionMode = "sync",
+    inference_delay: int = 0,
+    rtc_guidance_weight: float | None = None,
+    rtc_schedule: RtcSchedule | None = None,
     max_episode_steps: int = DEFAULT_MAX_EPISODE_STEPS,
     perturbation: PerturbationConfig | None = None,
     env_wrapper: Callable[[gym.Env], gym.Env] | None = None,
@@ -615,6 +656,45 @@ def evaluate_policy(
     )
 
     resolved_perturbation = perturbation or PerturbationConfig()
+    use_rtc_controller = (
+        execution_mode != "sync"
+        or inference_delay > 0
+        or rtc_guidance_weight is not None
+        or rtc_schedule is not None
+    )
+    rtc_controller: DiffusionRTCController | None = None
+    resolved_rtc_beta: float | None = None
+    resolved_rtc_schedule: RtcSchedule | None = None
+
+    if use_rtc_controller:
+        if not bundle.is_lerobot or bundle.policy_type != "diffusion":
+            raise ValueError(
+                f"Execution mode {execution_mode!r} / inference_delay={inference_delay} is only "
+                f"supported for Diffusion policies, got {bundle.policy_type!r}."
+            )
+        if inference_delay > 0 and resolved_perturbation.obs_delay > 0:
+            raise ValueError(
+                "Cannot combine --inference-delay > 0 with --obs-delay > 0 (would double-delay)."
+            )
+        resolved_rtc_beta = (
+            float(rtc_guidance_weight)
+            if rtc_guidance_weight is not None
+            else (2.5 if execution_mode == "async_rtc" else None)
+        )
+        resolved_rtc_schedule = (
+            rtc_schedule
+            if rtc_schedule is not None
+            else ("exp" if execution_mode == "async_rtc" else None)
+        )
+        rtc_controller = DiffusionRTCController(
+            bundle.policy,
+            mode=execution_mode,
+            inference_delay=inference_delay,
+            execution_horizon=bundle.n_action_steps,
+            max_guidance_weight=resolved_rtc_beta if resolved_rtc_beta is not None else 0.0,
+            prefix_schedule=resolved_rtc_schedule if resolved_rtc_schedule is not None else "exp",
+        )
+
     resolved_wrapper = env_wrapper
     if resolved_wrapper is None and resolved_perturbation.is_active:
         resolved_wrapper = lambda e: PerturbedPushTWrapper(e, resolved_perturbation)  # noqa: E731
@@ -624,6 +704,7 @@ def evaluate_policy(
     episodes: list[EpisodeResult] = []
     all_forward_ms: list[float] = []
     all_step_ms: list[float] = []
+    all_boundary_jumps: list[float] = []
     cached_frames: dict[int, list[np.ndarray]] = {}
     record_during_eval = save_gifs and rng_mode == "global" and len(seed_list) <= 5
     composite_policy_view = resolved_perturbation.is_active
@@ -631,19 +712,21 @@ def evaluate_policy(
     try:
         with torch.no_grad():
             for seed in seed_list:
-                ep_res, fwd_ms, stp_ms, frames = _run_episode(
+                ep_res, fwd_ms, stp_ms, jumps_px, frames = _run_episode(
                     env,
                     bundle,
                     seed=seed,
                     device=device,
                     rng_mode=rng_mode,
                     max_episode_steps=max_episode_steps,
+                    rtc_controller=rtc_controller,
                     record_frames=record_during_eval,
                     composite_policy_view=composite_policy_view,
                 )
                 episodes.append(ep_res)
                 all_forward_ms.extend(fwd_ms)
                 all_step_ms.extend(stp_ms)
+                all_boundary_jumps.extend(jumps_px)
                 if record_during_eval:
                     cached_frames[seed] = frames
 
@@ -673,6 +756,7 @@ def evaluate_policy(
                     rng_mode=rng_mode,
                     max_episode_steps=max_episode_steps,
                     cached_frames=cached_frames,
+                    rtc_controller=rtc_controller,
                     composite_policy_view=composite_policy_view,
                     compact_gifs=resolved_perturbation.noise_std > 0.0,
                 )
@@ -686,6 +770,8 @@ def evaluate_policy(
     fwd_p50 = float(np.percentile(steady_fwd, 50)) if steady_fwd else 0.0
     fwd_p95 = float(np.percentile(steady_fwd, 95)) if steady_fwd else 0.0
     amortized_ms = float(np.mean(steady_stp)) if steady_stp else 0.0
+    mean_jump = float(np.mean(all_boundary_jumps)) if all_boundary_jumps else None
+    p95_jump = float(np.percentile(all_boundary_jumps, 95)) if all_boundary_jumps else None
 
     successes = [ep.success for ep in episodes]
     max_rewards = [ep.max_reward for ep in episodes]
@@ -702,6 +788,10 @@ def evaluate_policy(
         num_inference_steps=bundle.num_inference_steps,
         n_action_steps=bundle.n_action_steps,
         temporal_ensemble_coeff=bundle.temporal_ensemble_coeff,
+        execution_mode=execution_mode,
+        inference_delay=inference_delay,
+        rtc_guidance_weight=resolved_rtc_beta,
+        rtc_schedule=resolved_rtc_schedule,
         perturbation=resolved_perturbation,
         n_episodes=len(episodes),
         seeds=seed_list,
@@ -713,6 +803,8 @@ def evaluate_policy(
         forward_latency_p50_ms=fwd_p50,
         forward_latency_p95_ms=fwd_p95,
         amortized_step_latency_ms=amortized_ms,
+        mean_boundary_jump=mean_jump,
+        p95_boundary_jump=p95_jump,
         eval_wall_s=time.perf_counter() - t_wall_start,
         gif_paths=gif_paths,
         provenance=_collect_provenance(device),

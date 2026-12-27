@@ -33,6 +33,7 @@ Controlled, seed-locked closed-loop benchmark comparing **Single-Step Behavioral
    - **Observation staleness (`k = 0..3` steps, `0–300 ms`, inducing `k` to `k+7` steps effective chunk staleness):** Both models degrade monotonically, with Diffusion EMA retaining a +24.0 pp lead at `k=3` (`32.0%` vs. ACT `8.0%`, McNemar `p = 0.0018`). ACT's near-miss rate surges from `28%` to `62%` due to fine-alignment overshoot right below PushT's 95% coverage threshold. Keeping fresh proprioception (`delay=2, vision-only`) recovers `+0.0980 [+0.0133, +0.1859]` avg max reward for ACT (`40.0%` vs. `32.0%`).
    - **Gaussian sensor noise (`σ = 15`):** Exposes a **+46.0 pp** architectural gap—Diffusion EMA (`52.0%`, `p = 0.2632` vs. clean) benefits from `n_obs_steps=2` temporal averaging, `GroupNorm`, and `RandomCrop(84, 84)`, whereas single-frame ImageNet `FrozenBatchNorm2d` ACT collapses to `6.0%` (McNemar `p = 2.38e-7`).
    - **Dynamic `24×24` black occlusion:** Breaks both policies (`0.0% / 0.0%`), demonstrating severe out-of-distribution sensitivity without cutout/random-erasing augmentation (`0.2848` ACT vs. `0.1535` Diffusion avg max reward).
+5. **Inference-time $\Pi\text{GDM}$ Real-Time Chunking (RTC) eliminates delay-induced collapse with zero retraining:** Applying soft-masked $\Pi\text{GDM}$ prefix guidance directly to our frozen `DDIM-20` EMA checkpoint (`s = 8`, validation-calibrated `β = 1.0`, `exp` mask) recovers **`+40.0 pp`** over synchronous delayed execution at `d = 3` (`300 ms`: **`72.0%`** vs. `32.0%`, McNemar `p = 8.80e-5`, Δreward `+0.1097 [+0.0401, +0.1810]`) and **`+20.0 pp`** over unguided asynchronous stitching (`52.0%`, `p = 0.0525`), holding success flat across `d = 1..3` (`70.0% → 68.0% → 72.0%`) while reducing chunk-boundary action jumps vs. `Async Naive` (`-1.19 px [-2.04, -0.32]` at `d = 3`). Hard RePaint prefix replacement (`58.0–64.0%`) smooths boundaries further (`16.90 px` at `d = 3`) at low overhead (`51.7 ms` p95) but trails soft-masked $\Pi\text{GDM}$ RTC by `-6 to -12 pp` across all delays. Backpropagating VJPs through the 1D U-Net increases chunk-query p95 latency by **`1.97×`** (`46.9 ms → 92.2–92.6 ms`), staying just inside the 10 Hz (`100 ms`) real-time budget.
 
 ---
 
@@ -74,6 +75,26 @@ All numbers below are generated directly from committed [`results/*.json`](resul
 | Gaussian Noise (`σ=15`) | 6.0% [2.1%, 16.2%] | 0.6149 (36%) | **52.0%** [38.5%, 65.2%] | 0.9422 (34%) |
 | Black Occlusion (`24×24 px`) | 0.0% [0.0%, 7.1%] | 0.2848 (2%) | **0.0%** [0.0%, 7.1%] | 0.1535 (0%) |
 
+### Inference-Time Real-Time Chunking (RTC) Delay Mitigation (Frozen Diffusion EMA DDIM-20, `s=8`, `β=1.0`, `N=50`)
+
+*(Guidance weight `β = 1.0` was selected strictly on disjoint validation seeds `1000..1009` prior to evaluating benchmark seeds `0..49`; zero model retraining.)*
+
+| Execution Mode & Delay | Success Rate (95% Wilson CI) | Avg Max Reward (Cov) | Near-Miss (≥0.85) | Boundary Jump (mean / p95) | Chunk Query p95 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Sync Delayed (d=0, clean) | **64.0%** [50.1%, 75.9%] | 0.9890 (94.0%) | 36.0% | 10.55 / 26.36 px | 46.75 ms |
+| Sync Delayed (d=1) | **50.0%** [36.6%, 63.4%] | 0.9433 (89.6%) | 38.0% | 7.43 / 19.60 px | 46.93 ms |
+| Sync Delayed (d=2) | **48.0%** [34.8%, 61.5%] | 0.8906 (84.6%) | 28.0% | 12.68 / 32.84 px | 46.90 ms |
+| Sync Delayed (d=3) | **32.0%** [20.8%, 45.8%] | 0.8455 (80.3%) | 36.0% | 20.96 / 50.32 px | 47.03 ms |
+| Async Naive (d=1) | **72.0%** [58.3%, 82.5%] | 0.9641 (91.6%) | 22.0% | 13.12 / 34.49 px | 46.90 ms |
+| Async Naive (d=2) | **64.0%** [50.1%, 75.9%] | 0.9657 (91.7%) | 30.0% | 17.70 / 50.65 px | 47.02 ms |
+| Async Naive (d=3) | **52.0%** [38.5%, 65.2%] | 0.9561 (90.8%) | 40.0% | 20.23 / 56.83 px | 46.82 ms |
+| Async RePaint (d=1) | **64.0%** [50.1%, 75.9%] | 0.9659 (91.8%) | 28.0% | 12.70 / 33.76 px | 51.67 ms |
+| Async RePaint (d=2) | **58.0%** [44.2%, 70.6%] | 0.9605 (91.2%) | 34.0% | 15.23 / 42.01 px | 51.68 ms |
+| Async RePaint (d=3) | **60.0%** [46.2%, 72.4%] | 0.9512 (90.4%) | 30.0% | 16.90 / 46.98 px | 51.61 ms |
+| Async PiGDM RTC (d=1, β=1.0) | **70.0%** [56.2%, 80.9%] | 0.9721 (92.4%) | 26.0% | 13.29 / 33.47 px | 92.23 ms |
+| Async PiGDM RTC (d=2, β=1.0) | **68.0%** [54.2%, 79.2%] | 0.9553 (90.8%) | 24.0% | 16.65 / 44.60 px | 92.29 ms |
+| Async PiGDM RTC (d=3, β=1.0) | **72.0%** [58.3%, 82.5%] | 0.9552 (90.7%) | 20.0% | 19.17 / 55.78 px | 92.64 ms |
+
 ### Matched-Seed Paired Statistical Tests (McNemar Exact & 10,000-Resample Paired Bootstrap)
 
 | Comparison (A vs B) | Δ Success (pp) | Discordant (A-only / B-only) | McNemar p-value | Δ Avg Max Reward [95% Bootstrap CI] |
@@ -94,6 +115,13 @@ All numbers below are generated directly from committed [`results/*.json`](resul
 | Stress: Diffusion noise σ=15 vs Clean | -12.0 pp | 7 / 13 | 0.2632 (`n.s.`) | -0.0468 [-0.0844, -0.0150] |
 | Stress: ACT noise σ=15 vs Clean | -38.0 pp | 1 / 20 | 2.10e-05 (`***`) | -0.2036 [-0.3205, -0.0878] |
 | Stress: Diffusion vs ACT at noise σ=15 | +46.0 pp | 23 / 0 | 2.38e-07 (`***`) | +0.3273 [+0.2299, +0.4286] |
+| RTC: PiGDM vs Sync (d=1) | +20.0 pp | 16 / 6 | 0.0525 (`n.s.`) | +0.0288 [-0.0153, +0.0715] |
+| RTC: PiGDM vs Sync (d=2) | +20.0 pp | 16 / 6 | 0.0525 (`n.s.`) | +0.0648 [-0.0066, +0.1327] |
+| RTC: PiGDM vs Sync (d=3) | +40.0 pp | 23 / 3 | 8.80e-05 (`***`) | +0.1097 [+0.0401, +0.1810] |
+| RTC: Async Naive vs Sync (d=3) | +20.0 pp | 15 / 5 | 0.0414 (`*`) | +0.1105 [+0.0430, +0.1804] |
+| RTC: Hard RePaint vs Sync (d=3) | +28.0 pp | 19 / 5 | 0.0066 (`**`) | +0.1057 [+0.0459, +0.1690] |
+| RTC: PiGDM vs Async Naive (d=3) | +20.0 pp | 16 / 6 | 0.0525 (`n.s.`) | -0.0008 [-0.0288, +0.0280] |
+| RTC: PiGDM vs Hard RePaint (d=3) | +12.0 pp | 15 / 9 | 0.3075 (`n.s.`) | +0.0040 [-0.0449, +0.0494] |
 
 ---
 
@@ -104,10 +132,12 @@ All numbers below are generated directly from committed [`results/*.json`](resul
 
 ![Max-Coverage Threshold Sensitivity Curve](assets/reward_ecdf.png)
 
-### Real-Time Latency Pareto & Deployment Perturbation Robustness
+### Real-Time Latency Pareto, Deployment Perturbations & Real-Time Chunking (RTC)
 ![Latency vs Success Pareto Frontier](assets/latency_pareto.png)
 
 ![Closed-Loop Perturbation Stress-Test](assets/perturbation_robustness.png)
+
+![Inference-Time Real-Time Chunking Delay Mitigation](assets/rtc_delay_mitigation.png)
 
 ---
 
@@ -171,6 +201,12 @@ SDL_VIDEODRIVER=dummy uv run --no-sync pusht-bench eval \
   outputs/diffusion_pusht/checkpoints/050000/pretrained_model_ema \
   --run-id stress_diffusion_delay3_both --noise-scheduler ddim --num-inference-steps 20 \
   --obs-delay 3 --delay-mode both
+
+# Inference-time PiGDM Real-Time Chunking (zero retraining, d=3, beta=1.0)
+SDL_VIDEODRIVER=dummy uv run --no-sync pusht-bench eval \
+  outputs/diffusion_pusht/checkpoints/050000/pretrained_model_ema \
+  --run-id rtc_async_pigdm_d3 --noise-scheduler ddim --num-inference-steps 20 \
+  --execution-mode async_rtc --inference-delay 3 --rtc-guidance-weight 1.0 --rtc-schedule exp
 ```
 
 ### 4. Regenerate Figures, Tables & Run Checks (CPU-Only)
@@ -190,4 +226,4 @@ SDL_VIDEODRIVER=dummy uv run --no-sync pytest -m "not gpu" -v
 - **Single training seed vs. 50-seed evaluation variance:** Each recipe is trained with one fixed training seed (`seed=1000`) to fit within a ~2-hour single-GPU budget; all reported confidence intervals and McNemar / paired-bootstrap tests quantify closed-loop rollout variance across 50 matched initial states (`0..49`), not across multiple independent training runs. Furthermore, the non-significant `DDIM-100` (`46%`) vs. `DDPM-100` (`64%`, `p = 0.0636`) gap highlights how N=50 evaluation still carries meaningful variance near PushT's strict binary coverage cliff (`15` `DDIM-100` failures landed in `max_reward ∈ [0.955, 0.997]`).
 - **2D planar contact scope:** `gym-pusht` was selected deliberately to isolate action-chunking, multimodal modeling, latency, and closed-loop observation-staleness dynamics with high statistical power and zero hardware/EGL fragility. Extending these stress-tests to 3D bimanual manipulation (e.g., ALOHA / LIBERO) and physical hardware latency remains important future work.
 - **Zero-shot occlusion fragility (`0.0%`):** Neither ACT nor Diffusion Policy tolerates unmodeled high-contrast `24×24` black occlusion patches (`0.2848` / `0.1535` avg max reward), motivating explicit random-erasing/cutout augmentation and multi-view redundancy.
-- **Mitigating inference stalls & chunk staleness via Real-Time Chunking (RTC):** Slice 5 demonstrates that even modest observation lag (`k = 1..3` steps, inducing `k` to `k+7` steps of effective action-chunk staleness) sharply degrades closed-loop precision, while `DDPM-100` (`229 ms`) already violates 10 Hz ticks. **Real-Time Chunking** (Black, Galliker & Levine, *Real-Time Execution of Action Chunking Flow Policies*, NeurIPS 2025, [`arXiv:2506.07339`](https://arxiv.org/abs/2506.07339))—which generates the next chunk asynchronously while freezing guaranteed-to-execute prefix actions and inpainting the remainder—is the direct algorithmic next step for closing the gap between open-loop chunk commitment and real-time closed-loop reactivity.
+- **Inference-time RTC VJP overhead & smoothness-vs-success trade-off:** Slice 7 demonstrates that training-free soft-masked $\Pi\text{GDM}$ Real-Time Chunking (Black, Galliker & Levine, NeurIPS 2025, [`arXiv:2506.07339`](https://arxiv.org/abs/2506.07339); Song et al., ICLR 2023) recovers `+40.0 pp` (`72.0%` vs. `32.0%`, `p = 8.80e-5`) under 300 ms delay on our frozen `DDIM-20` checkpoint without retraining. However, computing U-Net VJPs at every denoising step doubles chunk-query latency (`46.9 ms → 92.6 ms` p95, `1.97×`), leaving little margin inside a 10 Hz (`100 ms`) control tick, and higher guidance clipping (`β = 5.0` on validation) smooths chunk seams further at the cost of increased near-misses compared to `β = 1.0`. Training-time action-prefix conditioning (which amortizes prefix consistency into the denoiser weights with zero inference-time autograd overhead) is the natural follow-up for faster control loops.
