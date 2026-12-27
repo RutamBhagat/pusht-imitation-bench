@@ -1,0 +1,96 @@
+# Engineering & Debugging Notes
+
+A chronological record of non-obvious failures, silent misconfigurations, and falsified hypotheses encountered while building `pusht-imitation-bench` on `huggingface/lerobot==0.7.1`, `gym-pusht==0.1.8`, PyTorch (`cu130` / RTX 5080 `sm_120`), and `uv`. Each entry captures the symptom, how the root cause was narrowed down, primary sources, the fix, and the verification signal.
+
+---
+
+## 1. Environment, Dependency Resolution & Packaging (Slice 1)
+
+### 1.1 Downstream `uv` projects do not inherit `lerobot`'s `torchcodec` CPU routing
+- **Symptom / Risk:** Installing `lerobot[pusht]` on Linux via `uv` pulls PyPI's default `torchcodec` wheel (compiled against CUDA 13 runtime libraries), which either bloats CPU-only CI/Colab installs or triggers `libtorchcodec` ABI errors at video-decode time.
+- **Root Cause & Narrowing:** `uv` does not inherit `[tool.uv.sources]` from upstream packages, and ignores `[tool.uv.sources]` entries for purely transitive dependencies not declared directly by the root project.
+- **Sources:**
+  - `huggingface/lerobot` issues [#3199](https://github.com/huggingface/lerobot/issues/3199) and [#4393](https://github.com/huggingface/lerobot/issues/4393)
+  - `astral-sh/uv` extra-conflict pattern ([#6830](https://github.com/astral-sh/uv/issues/6830))
+- **Fix:** Split `[project] dependencies` (lightweight inference/eval/reporting — no `lerobot[pusht]` or `torchcodec`) from optional `[project.optional-dependencies].train` in `pyproject.toml`. Promoted `torchcodec` directly into the `train` extra with a Linux marker so `[tool.uv.sources]` routes it explicitly to `pytorch-cpu`, alongside mutually exclusive `cpu` / `cu130` extras declared in `[tool.uv] conflicts`.
+- **Verification:** `uv sync --frozen --extra cpu --group dev --dry-run` resolves `torch+cpu` with zero CUDA or `torchcodec` wheels; local `--extra train --extra cu130` resolves `torch+cu130` + `torchcodec+cpu` and decodes `lerobot/pusht` frames cleanly with `_video_backend="torchcodec"`.
+
+### 1.2 `gym-pusht` `pygame` overwriting `lerobot[pusht]`'s `pygame-ce`
+- **Symptom / Risk:** `gym-pusht==0.1.8` declares `pygame<2.7.0,>=2.5.2`, colliding in the same `pygame` import namespace with `lerobot[pusht]`'s `pygame-ce>=2.5.8,<2.6.0`. Additionally, headless X11/Wayland sessions spawn GUI windows if SDL is not configured.
+- **Fix:** Added `exclude-dependencies = ["pygame"]` under `[tool.uv]` in `pyproject.toml`, pinned `pygame-ce>=2.5.8,<2.6.0` in core dependencies, and defaulted `SDL_VIDEODRIVER=dummy` in `src/pusht_bench/cli.py`.
+- **Verification:** `uv.lock` contains `pygame-ce==2.5.9` and zero `pygame` packages; headless `gym_pusht/PushT-v0` rollouts render `rgb_array` frames with zero GUI popups.
+
+### 1.3 Trackio auto-sync enabled by default in LeRobot v0.7.1
+- **Symptom / Risk:** When local Hugging Face CLI auth is active, `lerobot-train` defaults to syncing experiments to `<user>/lerobot-trackio`.
+- **Source:** `huggingface/lerobot` [#5217](https://github.com/huggingface/lerobot/issues/5217).
+- **Fix:** `TrainRecipe.to_lerobot_cli_args()` in `src/pusht_bench/schemas.py` unconditionally injects `--trackio.enable=false` and `--policy.push_to_hub=false`, enforced by unit tests in `tests/test_eval_contract.py`, `tests/test_act_slice3.py`, and `tests/test_diffusion_slice4.py`.
+
+---
+
+## 2. Evaluation Semantics & `lerobot-eval` Parity (Slice 2)
+
+### 2.1 `gym-pusht` reward normalization cliff (`max_reward == 1.0`, not `0.95`)
+- **Symptom / Risk:** Treating `max_reward >= 0.95` as task success misclassifies failed episodes as successes.
+- **Root Cause & Narrowing:** Inspected `gym_pusht/envs/pusht.py`: `reward = np.clip(coverage / self.success_threshold, 0.0, 1.0)` where `success_threshold = 0.95`, and `terminated = is_success = coverage > 0.95`. Thus `max_reward = 0.97` corresponds to `coverage = 92.2%` (`is_success = False`), and success occurs only at `max_reward == 1.0`.
+- **Fix:** `src/pusht_bench/eval_harness.py` records `success` strictly from `info["is_success"]`, stores `max_coverage = max_reward * 0.95`, and defines Near-Miss Rate as `(not success) and (max_reward >= 0.85)`.
+- **Verification:** `test_pusht_50_seed_deterministic_reset_and_reward_threshold` in `tests/test_eval_contract.py` explicitly positions the T-block both inside (`coverage > 0.95`, `reward == 1.0`, `is_success == True`) and just outside (`0.85 <= coverage <= 0.95`, `reward < 1.0`, `is_success == False`) the goal pose.
+
+### 2.2 Global vs. per-episode RNG seeding for stochastic Diffusion rollouts
+- **Symptom / Risk:** Seeding `env.reset(seed=i)` alone does not make Diffusion Policy episodes deterministic or reproducible across subset runs, because denoising calls `torch.randn` at every replanning step. Meanwhile, upstream `lerobot-eval` calls `set_seed(cfg.seed)` once globally before the episode loop.
+- **Source:** `huggingface/lerobot` [#3274](https://github.com/huggingface/lerobot/issues/3274), [#5525](https://github.com/huggingface/lerobot/issues/5525), and `lerobot/scripts/lerobot_eval.py`.
+- **Fix:** `evaluate_policy()` defaults to `--rng-mode per-episode` (seeding `torch.manual_seed(seed)` + `torch.cuda.manual_seed_all(seed)` and resetting policy/processors before every episode) for all 50-seed benchmark runs, while supporting `--rng-mode global` specifically to match upstream `lerobot-eval --eval.batch_size=1 --eval.use_async_envs=false` in parity tests.
+
+---
+
+## 3. ACT Training Presets & Pre-Init Config Overrides (Slice 3)
+
+### 3.1 `use_policy_training_preset=True` silently overwrites `--optimizer.*` CLI flags
+- **Symptom / Risk:** Passing `--optimizer.lr=...` to `lerobot-train` is silently discarded unless `--use_policy_training_preset=false` is also passed — and disabling the preset loses ACT's native dual param-group AdamW setup (separate LR for the pretrained ResNet18 backbone vs. transformer).
+- **Root Cause & Narrowing:** Verified directly in `lerobot/configs/train.py` (`TrainPipelineConfig.validate()`): when `use_policy_training_preset=True` and not resuming, `self.optimizer = active_cfg.get_optimizer_preset()` overwrites any `--optimizer.*` CLI values.
+- **Fix:** Configured ACT learning rates through policy-level preset fields (`--policy.optimizer_lr=5e-5`, `--policy.optimizer_lr_backbone=1e-5`) in `configs/act_*.yaml`, verified via `draccus.parse(TrainPipelineConfig, ...)` in `tests/test_act_slice3.py`.
+
+### 3.2 Post-`from_pretrained` `ACTConfig` mutations bypass dataclass `__post_init__`
+- **Symptom / Risk:** Eval-time overrides (`--n-action-steps`, `--temporal-ensemble-coeff`) must mutate `ACTConfig` before `ACTPolicy.from_pretrained(path, config=cfg)` so `self._action_queue` and `self.temporal_ensembler` construct properly in `ACTPolicy.__init__`. However, mutating fields after `PreTrainedConfig.from_pretrained()` skips `ACTConfig.__post_init__()` validation, allowing invalid combinations (e.g., `n_action_steps > chunk_size` or `n_action_steps > 1` with temporal ensembling).
+- **Fix:** Added explicit bounds/compatibility checks before `from_pretrained` and post-load assertions (`_action_queue.maxlen`, `temporal_ensembler.chunk_size`, `temporal_ensemble_coeff`) in `src/pusht_bench/eval_harness.py`, covered by `test_act_pre_init_eval_overrides` in `tests/test_act_slice3.py`.
+
+### 3.3 ACT under-convergence at 35k steps (`batch_size=32`)
+- **Symptom:** The first ACT ablation (`act_c20_a8_noaug`) reached only `24.0%` success (`44.0%` near-miss) at 35k steps with L1 loss still decreasing linearly (`0.116 -> 0.083 -> 0.069 -> 0.064`).
+- **Fix:** Because `ACTConfig.get_scheduler_preset()` is `None` (constant LR) and LeRobot `--resume=true` restores exact `EpisodeAwareSampler` epoch/offset, RNG, and Adam state, we extended `act_c20_a8_noaug` to `60,000` steps (`1.92M` samples, ~75 epochs, ~17 min total on RTX 5080) where success climbed to `44.0%` (at `050000`) / `42.0%` (at `060000`). Locked all three ACT YAML recipes to `steps: 60000` *before* training `act_c100_default` and `act_c20_a8_photoaug` so training sample counts remain strictly matched.
+
+---
+
+## 4. Diffusion Policy EMA, U-Net Sizing & DDPM/DDIM Diagnostics (Slice 4)
+
+### 4.1 LeRobot v0.7.1 `DiffusionConfig` default drift: unfrozen BatchNorm breaks EMA
+- **Symptom / Risk:** Inspecting LeRobot v0.7.1's `configuration_diffusion.py` before launching training revealed that defaults had shifted not only in horizon (`horizon=64, n_action_steps=32, crop_shape=None`), but also in vision normalization: `pretrained_backbone_weights="ResNet18_Weights.IMAGENET1K_V1"` with `use_group_norm=False` (unfrozen `nn.BatchNorm2d`).
+- **Root Cause & Narrowing:** Checked `lerobot/optim/ema.py`: `EMA.__init__()` tracks only trainable `named_parameters()` (`param.requires_grad`), **not** `BatchNorm2d` `running_mean`/`running_var` buffers. Unlike ACT (which uses `FrozenBatchNorm2d`), Diffusion Policy updates BatchNorm layers live while EMA averages only convolutional weights, creating a train/eval buffer mismatch.
+- **Sources:**
+  - `huggingface/lerobot` PR [#3202](https://github.com/huggingface/lerobot/pull/3202) (changed defaults to pretrained ResNet18 + `use_group_norm=False` for real-robot tasks without EMA) and PR [#4323](https://github.com/huggingface/lerobot/pull/4323) (added `--ema.type=warmup`)
+  - Official PushT reference `lerobot/diffusion_pusht/config.json` (`pretrained_backbone_weights: null`, `use_group_norm: true`)
+  - Chi et al. (`real-stanford/diffusion_policy`, `train_diffusion_unet_hybrid_workspace.yaml`): *"EMA destroys performance when used with BatchNorm; replace BatchNorm with GroupNorm."*
+- **Secondary Bug Found While Fixing (`schemas.py` `None` serialization):** Setting `pretrained_backbone_weights: null` in YAML initially serialized via `str(None)` to `--policy.pretrained_backbone_weights=None`. Testing against `draccus.parse(TrainPipelineConfig, ...)` showed Draccus parses `None` as the truthy string `"None"` (crashing `DiffusionRgbEncoder`), whereas `"null"` parses to Python `None`.
+- **Fix:** Updated `_format_cli_value()` in `src/pusht_bench/schemas.py` to emit `"null"` for `None`, and explicitly pinned `pretrained_backbone_weights: null` + `use_group_norm: true` + `use_separate_rgb_encoder_per_camera: false` in `configs/diffusion_pusht.yaml`.
+- **Verification:** `test_diffusion_recipe_pins_canonical_pusht_and_parses_draccus` passes; EMA checkpoint `050000` hit `90.0%` on disjoint validation seeds `1000..1009` and `64.0%` on benchmark seeds `0..49` (matching upstream `lerobot/diffusion_pusht`'s `63.8–65.4%`).
+
+### 4.2 263M vs. 76M U-Net throughput, latency, and Colab checkpoint budget
+- **Symptom / Measurement:** A 100-step timing probe on RTX 5080 (`batch_size=64`, `ema.type=warmup`) showed LeRobot's default `down_dims=[512, 1024, 2048]` (`263M` params) ran at `14.9 step/s` (fp32) / `15.9 step/s` (bf16 — memory-bandwidth bound in Adam + fp32 EMA updates), projecting ~112 min for 100k steps (exceeding our ≤2.5 h total GPU budget), a `~1.05 GB` safetensors checkpoint, and `584 ms` DDPM-100 inference latency.
+- **Narrowing & Source:** Original `real-stanford/diffusion_policy` `ConditionalUnet1D` defaults to `down_dims=[256, 512, 1024]` (`76M` params — still 1.5× larger than ACT's 52M params for a 2D action vector). Probing `[256, 512, 1024]` yielded `35.1 step/s` (`0.000 s` dataloader wait, `1.92 GB` VRAM), `227 ms` DDPM-100 latency, and `46 ms` DDIM-20 latency.
+- **Fix:** Pinned `down_dims: [256, 512, 1024]` in `configs/diffusion_pusht.yaml`.
+- **Verification:** Full 100k-step training (~264 epochs, including 4 periodic evals) finished in **52m 29s**, produced a Colab-friendly **291 MB** checkpoint, matched official 64% PushT success, and placed `DDPM-100` (`229 ms` p95) vs. `DDIM-20` (`47 ms` p95) cleanly straddling the `100 ms` 10 Hz real-time tick budget.
+
+### 4.3 Cross-test cuDNN autotuner cache flake in GPU `lerobot-eval` parity test
+- **Symptom:** After adding `tests/test_diffusion_slice4.py`, running the full suite caused `tests/test_eval_contract.py::test_eval_harness_matches_lerobot_eval_parity` to fail on `sum_reward` (`3.7535` vs `3.7866`, `abs=5e-3`), even though `max_reward` matched within `1e-3` and running the test in isolation passed cleanly.
+- **Root Cause & Narrowing:** `test_diffusion_ddim_override_deterministic_gpu` ran earlier in the same Python process with `torch.backends.cudnn.benchmark = False`, populating PyTorch's in-process cuDNN algorithm cache before `evaluate_policy(..., rng_mode="global")` enabled `cudnn.benchmark = True`. Upstream `lerobot-eval` ran in a fresh subprocess with a cold cuDNN cache, picking slightly different convolution kernels whose ~1e-4 per-step float differences compounded over 300 physics steps × 100 DDPM steps.
+- **Fix:** Updated `test_eval_harness_matches_lerobot_eval_parity` in `tests/test_eval_contract.py` to invoke `pusht-bench eval` in its own subprocess (mirroring `lerobot-eval`), guaranteeing identical cold cuDNN initialization and testing the CLI end-to-end.
+- **Verification:** Full `pytest tests/ -v` passes 10/10 tests reliably.
+
+### 4.4 Falsified Bug Hypothesis: Why `DDIM-100` (`46%`) trailed `DDPM-100` (`64%`) and `DDIM-20` (`64%`)
+- **Symptom:** On the 50-seed sweep (`0..49`), `DDIM-100` scored `46.0%` (`23/50`, `avg_max_reward=0.9358`) vs. `64.0%` (`32/50`) for both `DDPM-100` (`0.9772`) and `DDIM-20` (`0.9890`), and `60.0%` for `DDIM-10` (`0.9569`).
+- **Initial Hypothesis (Falsified):** With `squaredcos_cap_v2` and `timestep_spacing="leading"`, `DDIM-100` starts at `t=99` where `alphas_cumprod[99] = 2.43e-7` (`sqrt(alpha) = 4.9e-4`), whereas `DDIM-20` starts at `t=95` (`3.88e-3`) and `DDIM-10` at `t=90` (`1.95e-2`). We suspected `clip_sample=True` at `t=99` with `eta=0` was saturating `pred_x0` to `±1` corners and corrupting the deterministic trajectory.
+- **Diagnostic Experiment:** Evaluated `DDPM-100`, `DDIM-100`, `DDIM-50`, `DDIM-20`, and `DDIM-10` on a real PushT observation across 200 samples and from the *exact same* initial Gaussian noise $z_T$:
+  - `abs > 0.99` saturation was **`0.0%`** across all five schedulers, with nearly identical action means/stds.
+  - From identical $z_T$, single-step ODE divergence vs. `DDIM-100` was tiny: `0.0015` (`DDIM-50`, ~0.4 px), `0.0061` (`DDIM-20`, ~1.5 px), `0.0106` (`DDIM-10`, ~2.7 px) — proving **zero scheduler bug**.
+- **Actual Explanation:**
+  1. **N=50 variance near PushT's 95% coverage cliff:** `DDIM-100` vs. `DDPM-100` binary success is not statistically significant (McNemar $p = 0.0636$; overlapping 95% Wilson CIs `[33.0%, 59.6%]` vs. `[50.1%, 75.9%]`). Even `DDIM-20` vs. `DDPM-100` (both `64%`) flipped on `24/50` episodes (`12` each way). Fifteen of `DDIM-100`'s failed episodes reached `max_reward ∈ [0.955, 0.997]` (`76%` reached `≥0.95` reward; `86%` reached `≥0.85`).
+  2. **Closed-loop chaotic contact sensitivity & stochastic vs. deterministic sampling:** In contact-rich 2D pushing, 1–2 px action differences compound over 200+ steps, and deterministic `DDIM` (`eta=0`) lacks `DDPM`'s intermediate Langevin noise for escaping minor score-estimation drift.
+- **Decision:** Keep all four runs reported transparently; use Pareto-optimal `DDIM-20` (`64.0%`, `0.9890` avg max reward, `46.9 ms` p95) as the Diffusion baseline for Slice 5 closed-loop perturbation stress-tests.
